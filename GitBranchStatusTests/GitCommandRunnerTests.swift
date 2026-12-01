@@ -196,7 +196,7 @@ struct GitCommandRunnerTests {
         let parentPID = try processID(in: parentPIDURL)
         let childPID = try processID(in: childPIDURL)
         try await waitUntil(timeout: .seconds(2)) {
-            !self.processExists(parentPID) && !self.processExists(childPID)
+            !processExists(parentPID) && !processExists(childPID)
         }
     }
 
@@ -237,7 +237,7 @@ struct GitCommandRunnerTests {
         let parentPID = try processID(in: parentPIDURL)
         let childPID = try processID(in: childPIDURL)
         try await waitUntil(timeout: .seconds(2)) {
-            !self.processExists(parentPID) && !self.processExists(childPID)
+            !processExists(parentPID) && !processExists(childPID)
         }
     }
 
@@ -333,16 +333,6 @@ struct GitCommandRunnerTests {
             .deletingLastPathComponent()
     }
 
-    private func makeTemporaryDirectory(prefix: String) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(prefix)\(UUID().uuidString)")
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
-        return directory
-    }
-
     private func canonicalPath(_ url: URL) -> String {
         let resolvedPath = url.path.withCString { realpath($0, nil) }
         guard let resolvedPath else { return url.standardizedFileURL.path }
@@ -360,35 +350,6 @@ struct GitCommandRunnerTests {
         echo "$child" > "$2"
         wait "$child"
         """
-        try script.write(to: url, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755],
-            ofItemAtPath: url.path
-        )
-    }
-
-    private func processID(in url: URL) throws -> pid_t {
-        let contents = try String(contentsOf: url, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return try #require(pid_t(contents))
-    }
-
-    private func processExists(_ processID: pid_t) -> Bool {
-        kill(processID, 0) == 0 || errno == EPERM
-    }
-
-    private func waitUntil(
-        timeout: Duration,
-        condition: () -> Bool
-    ) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while !condition() {
-            guard clock.now < deadline else {
-                Issue.record("Condition was not satisfied before timeout")
-                return
-            }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try writeExecutable(to: url, script: script)
     }
 }

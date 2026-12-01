@@ -16,6 +16,8 @@
 		A1000000000000000000000A /* WelcomeRenderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000C /* WelcomeRenderingTests.swift */; };
 		A1000000000000000000000B /* GitBranchStatus.icon in Resources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D /* GitBranchStatus.icon */; };
 		A1000000000000000000000C /* GitCommandRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* GitCommandRunnerTests.swift */; };
+		A1000000000000000000000D /* RepositoryScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000F /* RepositoryScannerTests.swift */; };
+		A1000000000000000000000E /* TestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* TestSupport.swift */; };
 		E96B98E33015CCA500D845CE /* GitCommandRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E96B98E23015CC9900D845CE /* GitCommandRunner.swift */; };
 		E9B186543030CA6B007B2E09 /* ProcessGit in Frameworks */ = {isa = PBXBuildFile; productRef = E9B186533030CA6B007B2E09 /* ProcessGit */; };
 /* End PBXBuildFile section */
@@ -43,6 +45,8 @@
 		B1000000000000000000000C /* WelcomeRenderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WelcomeRenderingTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000000D /* GitBranchStatus.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = GitBranchStatus.icon; sourceTree = "<group>"; };
 		B1000000000000000000000E /* GitCommandRunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitCommandRunnerTests.swift; sourceTree = "<group>"; };
+		B1000000000000000000000F /* RepositoryScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryScannerTests.swift; sourceTree = "<group>"; };
+		B10000000000000000000010 /* TestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSupport.swift; sourceTree = "<group>"; };
 		E96B98E23015CC9900D845CE /* GitCommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitCommandRunner.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -96,6 +100,8 @@
 				B10000000000000000000007 /* ModelsTests.swift */,
 				B1000000000000000000000C /* WelcomeRenderingTests.swift */,
 				B1000000000000000000000E /* GitCommandRunnerTests.swift */,
+				B1000000000000000000000F /* RepositoryScannerTests.swift */,
+				B10000000000000000000010 /* TestSupport.swift */,
 			);
 			path = GitBranchStatusTests;
 			sourceTree = "<group>";
@@ -232,6 +238,8 @@
 				A10000000000000000000007 /* ModelsTests.swift in Sources */,
 				A1000000000000000000000A /* WelcomeRenderingTests.swift in Sources */,
 				A1000000000000000000000C /* GitCommandRunnerTests.swift in Sources */,
+				A1000000000000000000000D /* RepositoryScannerTests.swift in Sources */,
+				A1000000000000000000000E /* TestSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

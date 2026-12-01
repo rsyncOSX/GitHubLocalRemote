@@ -4,6 +4,12 @@ Date: 2026-08-15
 Reviewed branch: `version-1.0.3`
 Baseline: `main`
 
+> **Note:** This review records the state on 2026-08-15. GitBranchStatus no
+> longer uses a local ProcessGit package: it now depends on
+> `https://github.com/rsyncOSX/ProcessGit`, pinned to 1.1.5 (see
+> [keyfeatures.md](keyfeatures.md)). Version numbers and test counts below are
+> as of the review date.
+
 ## Verdict
 
 The implementation on `version-1.0.2` is operationally more robust than the

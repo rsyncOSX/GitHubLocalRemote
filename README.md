@@ -30,7 +30,10 @@ If fetching fails, the app displays a warning and uses the cached remote
 references already present in the repository.
 
 Each project also shows uncommitted files and stashes, since a branch can be
-in sync with GitHub while work sits only in the working tree. The app
+in sync with GitHub while work sits only in the working tree, and marks the
+checked-out branch (or a detached HEAD). A single project can be rescanned
+with ⌘R or from its right-click menu, which also reveals it in Finder, opens
+it in Terminal or opens it on GitHub. The app
 remembers the last folder and scans it again at launch.
 
 Git is taken from Homebrew when installed (`/opt/homebrew/bin/git`, then

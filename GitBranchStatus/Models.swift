@@ -133,6 +133,8 @@ struct BranchRecord: Identifiable, Equatable, Sendable {
     var upstreamRemoteName: String? = nil
     /// True when the configured upstream no longer exists on the remote.
     var upstreamIsMissing = false
+    /// True for the branch checked out in the working tree.
+    var isCurrent = false
 
     /// A branch that exists only on the remote is someone else's work, not
     /// something to act on locally, so it does not need attention.
@@ -226,6 +228,21 @@ struct ProjectScan: Identifiable, Equatable, Sendable {
     var isShallowClone = false
     /// Uncommitted files and stashes; `nil` when Git could not report them.
     var localChanges: LocalChanges? = nil
+    /// The abbreviated commit checked out when HEAD is detached.
+    var detachedHeadOID: String? = nil
+
+    /// The checked-out branch, if any.
+    var currentBranchName: String? {
+        branches.first(where: \.isCurrent)?.name
+    }
+
+    /// What is checked out, for display: "On main", "Detached HEAD at …".
+    var headDescription: String? {
+        if let detachedHeadOID {
+            return "Detached HEAD at \(detachedHeadOID)"
+        }
+        return currentBranchName.map { "On \($0)" }
+    }
 
     var hasLocalChanges: Bool {
         localChanges.map { !$0.isClean } ?? false
@@ -279,6 +296,32 @@ struct CatalogScan: Equatable, Sendable {
     /// Git repositories with no remote on github.com (none at all, or only
     /// GitLab, GitHub Enterprise and similar hosts).
     var otherHostRepositories: [URL] = []
+
+    /// The catalog with one project replaced by a fresh scan of it. `nil`
+    /// means the repository no longer has a GitHub remote: it moves to
+    /// ``otherHostRepositories``.
+    func replacingProject(_ id: ProjectScan.ID, with project: ProjectScan?) -> CatalogScan {
+        guard let existing = projects.first(where: { $0.id == id }) else { return self }
+
+        var otherHosts = otherHostRepositories
+        let updatedProjects: [ProjectScan]
+        if let project {
+            updatedProjects = projects.map { $0.id == id ? project : $0 }
+        } else {
+            updatedProjects = projects.filter { $0.id != id }
+            otherHosts.append(existing.directoryURL)
+        }
+        return CatalogScan(
+            folderURL: folderURL,
+            candidateDirectoryCount: candidateDirectoryCount,
+            gitRepositoryCount: gitRepositoryCount,
+            githubRepositoryCount: githubRepositoryCount - (project == nil ? 1 : 0),
+            projects: updatedProjects,
+            scannedAt: scannedAt,
+            skippedRepositories: skippedRepositories,
+            otherHostRepositories: otherHosts
+        )
+    }
 
     /// Applies a partial result from a rescan of the same folder to the
     /// previous catalog, so projects not yet rescanned stay visible (and

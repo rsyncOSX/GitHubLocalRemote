@@ -1172,6 +1172,101 @@ struct ModelsTests {
         #expect(defaults.string(forKey: AppModel.lastFolderKey) == nil)
     }
 
+    // MARK: - Current branch and single-project rescan
+
+    @MainActor
+    @Test
+    func testScannerMarksTheCheckedOutBranch() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusCurrent-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        let git = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+        let branchName = try await git.run(["symbolic-ref", "--short", "HEAD"], in: repositoryURL).output
+        _ = try await git.run(["branch", "other"], in: repositoryURL)
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+        let project = try #require(result.projects.first)
+
+        #expect(project.branches.filter(\.isCurrent).map(\.name) == [branchName])
+        #expect(project.currentBranchName == branchName)
+        #expect(project.detachedHeadOID == nil)
+        #expect(project.headDescription == "On \(branchName)")
+    }
+
+    @MainActor
+    @Test
+    func testScannerReportsADetachedHead() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusDetached-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        let git = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+        let shortOID = try await git.run(["rev-parse", "--short", "HEAD"], in: repositoryURL).output
+        _ = try await git.run(["checkout", "--quiet", "--detach"], in: repositoryURL)
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+        let project = try #require(result.projects.first)
+
+        #expect(!project.branches.contains { $0.isCurrent })
+        #expect(project.detachedHeadOID == shortOID)
+        #expect(project.headDescription == "Detached HEAD at \(shortOID)")
+    }
+
+    @MainActor
+    @Test
+    func testRescanningOneProjectUpdatesOnlyThatProject() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusRescanOne-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let firstURL = rootURL.appendingPathComponent("First")
+        let git = try await Self.createCommittedGitHubRepository(at: firstURL)
+        _ = try await Self.createCommittedGitHubRepository(at: rootURL.appendingPathComponent("Second"))
+
+        let model = AppModel(scanner: RepositoryScanner(fetchTimeout: .milliseconds(10)))
+        model.selectFolder(rootURL)
+        try await waitUntil(timeout: .seconds(5)) { model.phase == .loaded }
+        let before = try #require(model.catalogScan)
+        let firstID = try #require(before.projects.first { $0.name == "First" }?.id)
+        let second = try #require(before.projects.first { $0.name == "Second" })
+
+        _ = try await git.run(["branch", "added"], in: firstURL)
+        model.rescanProject(firstID)
+        #expect(model.isRescanning(firstID))
+        try await waitUntil(timeout: .seconds(5)) { !model.isRescanning(firstID) }
+
+        let after = try #require(model.catalogScan)
+        #expect(after.projects.map(\.name) == ["First", "Second"])
+        #expect(after.projects.first { $0.id == firstID }?.branches.contains { $0.name == "added" } == true)
+        #expect(after.projects.first { $0.name == "Second" } == second, "other projects are untouched")
+        #expect(model.errorMessage == nil)
+    }
+
+    @MainActor
+    @Test
+    func testRescannedProjectWithoutAGitHubRemoteLeavesTheList() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusRescanMoved-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let firstURL = rootURL.appendingPathComponent("First")
+        let git = try await Self.createCommittedGitHubRepository(at: firstURL)
+        _ = try await Self.createCommittedGitHubRepository(at: rootURL.appendingPathComponent("Second"))
+
+        let model = AppModel(scanner: RepositoryScanner(fetchTimeout: .milliseconds(10)))
+        model.selectFolder(rootURL)
+        try await waitUntil(timeout: .seconds(5)) { model.phase == .loaded }
+        let firstID = try #require(model.catalogScan?.projects.first { $0.name == "First" }?.id)
+        model.selectedProjectID = firstID
+
+        _ = try await git.run(["remote", "set-url", "origin", "https://gitlab.com/example/first.git"], in: firstURL)
+        model.rescanProject(firstID)
+        try await waitUntil(timeout: .seconds(5)) { !model.isRescanning(firstID) }
+
+        let scan = try #require(model.catalogScan)
+        #expect(scan.projects.map(\.name) == ["Second"])
+        #expect(scan.githubRepositoryCount == 1)
+        #expect(scan.otherHostRepositories.map(\.lastPathComponent) == ["First"])
+        #expect(model.selectedProject?.name == "Second")
+    }
+
     private static func catalog(_ folderURL: URL, projects: [ProjectScan]) -> CatalogScan {
         CatalogScan(
             folderURL: folderURL,

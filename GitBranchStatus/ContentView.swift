@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -122,13 +123,14 @@ private struct CatalogView: View {
     var body: some View {
         NavigationSplitView {
             ProjectSidebar(
+                model: model,
                 scan: model.catalogScan,
                 selectedProjectID: $model.selectedProjectID
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
         } detail: {
             if let project = model.selectedProject {
-                ProjectDetailView(project: project)
+                ProjectDetailView(model: model, project: project)
             } else if let scan = model.catalogScan, scan.projects.isEmpty {
                 NoProjectsView(scan: scan)
             } else {
@@ -197,6 +199,7 @@ private struct ScanStatusLine: View {
 }
 
 private struct ProjectSidebar: View {
+    let model: AppModel
     let scan: CatalogScan?
     @Binding var selectedProjectID: ProjectScan.ID?
 
@@ -205,8 +208,27 @@ private struct ProjectSidebar: View {
             if let scan {
                 Section("GitHub Projects") {
                     ForEach(scan.projects) { project in
-                        ProjectSidebarRow(project: project)
-                            .tag(project.id)
+                        ProjectSidebarRow(
+                            project: project,
+                            isRescanning: model.isRescanning(project.id)
+                        )
+                        .tag(project.id)
+                        .contextMenu {
+                            Button("Rescan Project", systemImage: "arrow.clockwise") {
+                                model.rescanProject(project.id)
+                            }
+                            .disabled(model.isScanning || model.isRescanning(project.id))
+                            Divider()
+                            Button("Reveal in Finder", systemImage: "folder") {
+                                ProjectLocations.revealInFinder(project.directoryURL)
+                            }
+                            Button("Open in Terminal", systemImage: "terminal") {
+                                ProjectLocations.openInTerminal(project.directoryURL)
+                            }
+                            Button("Open on GitHub", systemImage: "link") {
+                                NSWorkspace.shared.open(project.remoteWebURL)
+                            }
+                        }
                     }
                 }
             }
@@ -287,6 +309,7 @@ private struct SkippedRepositoriesLabel: View {
 
 private struct ProjectSidebarRow: View {
     let project: ProjectScan
+    var isRescanning = false
 
     private var isHealthy: Bool {
         project.warningMessage == nil && !project.branches.isEmpty && project.attentionCount == 0
@@ -314,9 +337,17 @@ private struct ProjectSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: isHealthy ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(isHealthy ? .green : .orange)
-                .accessibilityHidden(true)
+            Group {
+                if isRescanning {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: isHealthy ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(isHealthy ? .green : .orange)
+                }
+            }
+            .frame(width: 16)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(project.name)
@@ -338,6 +369,7 @@ private struct ProjectSidebarRow: View {
 }
 
 private struct ProjectDetailView: View {
+    let model: AppModel
     let project: ProjectScan
     @State private var filter: BranchFilter = .all
     @State private var searchText = ""
@@ -351,7 +383,7 @@ private struct ProjectDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ProjectHeader(project: project, filter: $filter)
+            ProjectHeader(model: model, project: project, filter: $filter)
 
             if let warning = project.warningMessage {
                 WarningBanner(message: warning)
@@ -398,8 +430,13 @@ private struct ProjectDetailView: View {
 }
 
 private struct ProjectHeader: View {
+    let model: AppModel
     let project: ProjectScan
     @Binding var filter: BranchFilter
+
+    private var isRescanning: Bool {
+        model.isRescanning(project.id)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -422,6 +459,11 @@ private struct ProjectHeader: View {
                         )
                     }
                     .font(.callout)
+                    if let head = project.headDescription {
+                        Label(head, systemImage: project.detachedHeadOID == nil ? "arrow.triangle.branch" : "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(project.detachedHeadOID == nil ? .secondary : Color.orange)
+                    }
                     if project.hasLocalChanges, let changes = project.localChanges {
                         Label("Uncommitted work: \(changes.summary)", systemImage: "pencil.circle")
                             .font(.callout)
@@ -439,12 +481,41 @@ private struct ProjectHeader: View {
 
                 Spacer()
 
-                Picker("Branch status", selection: $filter) {
-                    ForEach(BranchFilter.allCases) { filter in
-                        Text(filter.title).tag(filter)
+                VStack(alignment: .trailing, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Button {
+                            model.rescanProject(project.id)
+                        } label: {
+                            if isRescanning {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Label("Rescan", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .help("Fetch and compare this project again")
+                        .keyboardShortcut("r", modifiers: .command)
+                        .disabled(model.isScanning || isRescanning)
+
+                        Button("Finder", systemImage: "folder") {
+                            ProjectLocations.revealInFinder(project.directoryURL)
+                        }
+                        .help("Reveal the project folder in Finder")
+
+                        Button("Terminal", systemImage: "terminal") {
+                            ProjectLocations.openInTerminal(project.directoryURL)
+                        }
+                        .help("Open a Terminal window in the project folder")
                     }
+                    .controlSize(.small)
+
+                    Picker("Branch status", selection: $filter) {
+                        ForEach(BranchFilter.allCases) { filter in
+                            Text(filter.title).tag(filter)
+                        }
+                    }
+                    .frame(width: 170)
                 }
-                .frame(width: 170)
             }
 
             HStack(spacing: 10) {
@@ -545,8 +616,7 @@ private struct BranchTable: View {
                    let upstreamName = branch.upstreamName {
                     let upstream = "\(branch.upstreamRemoteName ?? remoteName)/\(upstreamName)"
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(branch.name)
-                            .lineLimit(1)
+                        BranchName(branch: branch)
                         Text("tracks \(upstream)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -558,9 +628,8 @@ private struct BranchTable: View {
                             : "\(branch.name) tracks \(upstream)"
                     )
                 } else {
-                    Text(branch.name)
-                        .lineLimit(1)
-                        .help(branch.name)
+                    BranchName(branch: branch)
+                        .help(branch.isCurrent ? "\(branch.name) is checked out" : branch.name)
                 }
             }
             .width(min: 160, ideal: 230)
@@ -591,6 +660,48 @@ private struct BranchTable: View {
             .width(55)
         }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
+    }
+}
+
+/// A branch name, marked when it is the checked-out branch.
+private struct BranchName: View {
+    let branch: BranchRecord
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(branch.name)
+                .fontWeight(branch.isCurrent ? .semibold : .regular)
+                .lineLimit(1)
+            if branch.isCurrent {
+                Text("current")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.tint.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.tint)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Opens a project folder in other apps.
+@MainActor
+enum ProjectLocations {
+    static func revealInFinder(_ folderURL: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([folderURL])
+    }
+
+    /// Opens a new Terminal window whose working directory is the folder.
+    static func openInTerminal(_ folderURL: URL) {
+        guard let terminalURL = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: "com.apple.Terminal"
+        ) else { return }
+        NSWorkspace.shared.open(
+            [folderURL],
+            withApplicationAt: terminalURL,
+            configuration: NSWorkspace.OpenConfiguration()
+        )
     }
 }
 

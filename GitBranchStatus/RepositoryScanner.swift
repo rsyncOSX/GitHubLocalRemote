@@ -5,6 +5,7 @@ enum RepositoryScannerError: LocalizedError, Sendable {
     case cannotReadFolder(String)
     case gitUnavailable(String)
     case malformedReferenceOutput(String)
+    case cannotReadRepository(path: String, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +15,8 @@ enum RepositoryScannerError: LocalizedError, Sendable {
             "Git could not be run, so no repositories were checked. \(message)"
         case let .malformedReferenceOutput(line):
             "Git returned an unexpected branch record: \(line)"
+        case let .cannotReadRepository(path, reason):
+            "\(path) could not be read: \(reason)"
         }
     }
 }
@@ -125,6 +128,8 @@ struct RepositoryScanner: Sendable {
 
     private struct LocalBranch {
         let oid: String
+        /// True for the branch checked out in the working tree.
+        let isCurrent: Bool
         /// The upstream branch name on the scanned remote, when one is configured.
         let upstreamBranch: String?
         /// The upstream when it is on another remote. The branch is then
@@ -169,6 +174,21 @@ struct RepositoryScanner: Sendable {
             progress: progress,
             update: update
         )
+    }
+
+    /// Fetches and compares one repository again, as a full scan would.
+    /// Returns `nil` when it no longer has a GitHub remote.
+    func rescanProject(at repositoryURL: URL) async throws -> ProjectScan? {
+        try await verifyGitIsAvailable(in: repositoryURL)
+        var resolvedSSHHosts: [String: String?] = [:]
+        switch try await githubRemote(in: repositoryURL, resolvedHosts: &resolvedSSHHosts) {
+        case let .github(name, remote):
+            return try await scanRepository(at: repositoryURL, remoteName: name, remote: remote)
+        case .notGitHub:
+            return nil
+        case let .failed(reason):
+            throw RepositoryScannerError.cannotReadRepository(path: repositoryURL.path, reason: reason)
+        }
     }
 
     private func performScan(
@@ -510,16 +530,17 @@ struct RepositoryScanner: Sendable {
                     "for-each-ref",
                     // The full refname is used: the short form becomes
                     // "heads/<name>" when a tag shares the branch name.
-                    "--format=%(refname)%09%(upstream)%09%(upstream:remotename)%09%(objectname)",
+                    // %(HEAD) is "*" for the checked-out branch, otherwise " ".
+                    "--format=%(refname)%09%(HEAD)%09%(upstream)%09%(upstream:remotename)%09%(objectname)",
                     "refs/heads/",
                 ],
-                fieldCount: 4,
+                fieldCount: 5,
                 in: repositoryURL
             )
             let localBranches = localRecords.rows
                 .reduce(into: [String: LocalBranch]()) { branches, fields in
-                    let upstream = fields[1]
-                    let upstreamRemote = fields[2]
+                    let upstream = fields[2]
+                    let upstreamRemote = fields[3]
                     let upstreamRemotePrefix = "refs/remotes/\(upstreamRemote)/"
                     // An upstream on another remote (for example a fork's
                     // "upstream") must not be replaced by the same-named
@@ -534,7 +555,8 @@ struct RepositoryScanner: Sendable {
                         )
                         : nil
                     branches[Self.removing("refs/heads/", from: fields[0])] = LocalBranch(
-                        oid: fields[3],
+                        oid: fields[4],
+                        isCurrent: fields[1] == "*",
                         upstreamBranch: otherRemoteUpstream == nil && upstream.hasPrefix(remotePrefix)
                             ? Self.removing(remotePrefix, from: upstream)
                             : nil,
@@ -589,6 +611,7 @@ struct RepositoryScanner: Sendable {
                         upstreamName: other.branchName,
                         upstreamRemoteName: other.remoteName,
                         upstreamIsMissing: upstreamOID == nil,
+                        isCurrent: local.isCurrent,
                         localOID: local.oid,
                         remoteOID: upstreamOID,
                         repositoryURL: repositoryURL
@@ -607,6 +630,7 @@ struct RepositoryScanner: Sendable {
                         upstreamName: local.upstreamBranch,
                         upstreamRemoteName: nil,
                         upstreamIsMissing: local.upstreamBranch != nil && remoteOID == nil,
+                        isCurrent: local.isCurrent,
                         localOID: local.oid,
                         remoteOID: remoteOID,
                         repositoryURL: repositoryURL
@@ -642,6 +666,7 @@ struct RepositoryScanner: Sendable {
 
             let isShallow = await isShallowClone(repositoryURL)
             let changes = try await localChanges(in: repositoryURL)
+            let detachedOID = await detachedHeadOID(in: repositoryURL)
             return ProjectScan(
                 id: repositoryURL.standardizedFileURL.path,
                 name: repositoryURL.lastPathComponent,
@@ -657,7 +682,8 @@ struct RepositoryScanner: Sendable {
                         : comparisonWarnings.joined(separator: "\n"),
                 ]),
                 isShallowClone: isShallow,
-                localChanges: changes
+                localChanges: changes,
+                detachedHeadOID: detachedOID
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -740,6 +766,20 @@ struct RepositoryScanner: Sendable {
         }
     }
 
+    /// The abbreviated commit HEAD points at when no branch is checked out,
+    /// otherwise `nil`. A repository with no commits yet is not detached.
+    private func detachedHeadOID(in repositoryURL: URL) async -> String? {
+        guard let symbolic = try? await git.run(
+            ["symbolic-ref", "--quiet", "HEAD"],
+            in: repositoryURL,
+            allowFailure: true
+        ), symbolic.exitCode == 1 else {
+            return nil
+        }
+        let commit = try? await git.run(["rev-parse", "--short", "HEAD"], in: repositoryURL)
+        return commit.map(\.output).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     /// In a shallow clone `rev-list` sees truncated history, so ahead and
     /// behind counts may be wrong. A failed check is treated as not shallow.
     private func isShallowClone(_ repositoryURL: URL) async -> Bool {
@@ -761,6 +801,7 @@ struct RepositoryScanner: Sendable {
         upstreamName: String?,
         upstreamRemoteName: String?,
         upstreamIsMissing: Bool,
+        isCurrent: Bool = false,
         localOID: String?,
         remoteOID: String?,
         repositoryURL: URL
@@ -783,7 +824,8 @@ struct RepositoryScanner: Sendable {
                         aheadCount: counts.ahead,
                         behindCount: counts.behind,
                         upstreamName: upstreamName,
-                        upstreamRemoteName: upstreamRemoteName
+                        upstreamRemoteName: upstreamRemoteName,
+                        isCurrent: isCurrent
                     ),
                     nil
                 )
@@ -800,7 +842,8 @@ struct RepositoryScanner: Sendable {
                         aheadCount: nil,
                         behindCount: nil,
                         upstreamName: upstreamName,
-                        upstreamRemoteName: upstreamRemoteName
+                        upstreamRemoteName: upstreamRemoteName,
+                        isCurrent: isCurrent
                     ),
                     "Could not compare \(branchName): \(error.localizedDescription)"
                 )
@@ -817,7 +860,8 @@ struct RepositoryScanner: Sendable {
                     behindCount: nil,
                     upstreamName: upstreamName,
                     upstreamRemoteName: upstreamRemoteName,
-                    upstreamIsMissing: upstreamIsMissing
+                    upstreamIsMissing: upstreamIsMissing,
+                    isCurrent: isCurrent
                 ),
                 nil
             )

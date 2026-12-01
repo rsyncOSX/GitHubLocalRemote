@@ -1087,6 +1087,91 @@ struct ModelsTests {
             .maxConcurrentRepositories == 1)
     }
 
+    // MARK: - Local changes and remembered folder
+
+    @MainActor
+    @Test
+    func testScannerReportsUncommittedFilesAndStashes() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusLocalChanges-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let dirtyURL = rootURL.appendingPathComponent("Dirty")
+        let git = try await Self.createCommittedGitHubRepository(at: dirtyURL)
+        let trackedURL = dirtyURL.appendingPathComponent("tracked.txt")
+        try "one\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        _ = try await git.run(["add", "tracked.txt"], in: dirtyURL)
+        _ = try await git.run(["-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Add"], in: dirtyURL)
+
+        // One stash, then one modified and one untracked file.
+        try "stashed\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        _ = try await git.run(["stash", "--quiet"], in: dirtyURL)
+        try "modified\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        try "new\n".write(to: dirtyURL.appendingPathComponent("untracked.txt"), atomically: true, encoding: .utf8)
+
+        _ = try await Self.createCommittedGitHubRepository(at: rootURL.appendingPathComponent("Clean"))
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+
+        let dirty = try #require(result.projects.first { $0.name == "Dirty" })
+        #expect(dirty.localChanges == LocalChanges(changedFileCount: 1, untrackedFileCount: 1, stashCount: 1))
+        #expect(dirty.hasLocalChanges)
+        #expect(!FileManager.default.fileExists(atPath: dirtyURL.appendingPathComponent(".git/index.lock").path))
+
+        let clean = try #require(result.projects.first { $0.name == "Clean" })
+        #expect(clean.localChanges?.isClean == true)
+        #expect(!clean.hasLocalChanges)
+    }
+
+    @Test
+    func testLocalChangesSummary() {
+        #expect(LocalChanges(changedFileCount: 0, untrackedFileCount: 0, stashCount: 0).summary == "No uncommitted changes")
+        #expect(LocalChanges(changedFileCount: 2, untrackedFileCount: 1, stashCount: 1).summary
+            == "2 changed · 1 untracked · 1 stash")
+        #expect(LocalChanges(changedFileCount: 0, untrackedFileCount: 0, stashCount: 3).summary == "3 stashes")
+    }
+
+    @MainActor
+    @Test
+    func testModelRemembersAndRestoresTheLastFolder() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusRemember-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let suiteName = "GitBranchStatusTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let scanner = RepositoryScanner(fetchTimeout: .milliseconds(10))
+
+        let first = AppModel(scanner: scanner, defaults: defaults)
+        first.selectFolder(rootURL)
+        try await waitUntil(timeout: .seconds(5)) { first.phase == .loaded }
+        #expect(defaults.string(forKey: AppModel.lastFolderKey) == rootURL.standardizedFileURL.path)
+
+        // A new launch scans the remembered folder without being asked.
+        let restored = AppModel(scanner: scanner, defaults: defaults)
+        restored.restoreLastFolder()
+        try await waitUntil(timeout: .seconds(5)) { restored.phase == .loaded }
+        #expect(restored.catalogScan?.folderURL.standardizedFileURL == rootURL.standardizedFileURL)
+
+        // Without defaults nothing is remembered or restored.
+        let forgetful = AppModel(scanner: scanner)
+        forgetful.restoreLastFolder()
+        #expect(forgetful.phase == .idle)
+    }
+
+    @MainActor
+    @Test
+    func testMissingRememberedFolderIsForgotten() throws {
+        let suiteName = "GitBranchStatusTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("/nonexistent/\(UUID().uuidString)", forKey: AppModel.lastFolderKey)
+
+        let model = AppModel(defaults: defaults)
+        model.restoreLastFolder()
+
+        #expect(model.phase == .idle)
+        #expect(defaults.string(forKey: AppModel.lastFolderKey) == nil)
+    }
+
     private static func catalog(_ folderURL: URL, projects: [ProjectScan]) -> CatalogScan {
         CatalogScan(
             folderURL: folderURL,

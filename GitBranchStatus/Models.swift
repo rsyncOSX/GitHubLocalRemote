@@ -186,6 +186,33 @@ struct BranchRecord: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Work in the working tree that branch comparison cannot see: a branch can
+/// be "in sync" while files are modified or work is stashed.
+struct LocalChanges: Equatable, Sendable {
+    /// Tracked files that are modified, staged, deleted or conflicted.
+    let changedFileCount: Int
+    let untrackedFileCount: Int
+    let stashCount: Int
+
+    var isClean: Bool {
+        changedFileCount == 0 && untrackedFileCount == 0 && stashCount == 0
+    }
+
+    var summary: String {
+        var parts: [String] = []
+        if changedFileCount > 0 {
+            parts.append("\(changedFileCount) changed")
+        }
+        if untrackedFileCount > 0 {
+            parts.append("\(untrackedFileCount) untracked")
+        }
+        if stashCount > 0 {
+            parts.append("\(stashCount) stash\(stashCount == 1 ? "" : "es")")
+        }
+        return parts.isEmpty ? "No uncommitted changes" : parts.joined(separator: " · ")
+    }
+}
+
 struct ProjectScan: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
@@ -197,6 +224,12 @@ struct ProjectScan: Identifiable, Equatable, Sendable {
     let warning: String?
     /// Ahead and behind counts may be incomplete in a shallow clone.
     var isShallowClone = false
+    /// Uncommitted files and stashes; `nil` when Git could not report them.
+    var localChanges: LocalChanges? = nil
+
+    var hasLocalChanges: Bool {
+        localChanges.map { !$0.isClean } ?? false
+    }
 
     /// A normalized warning suitable for presentation. Keeping this check at
     /// the model boundary prevents an empty diagnostic from being rendered as

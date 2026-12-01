@@ -10,12 +10,39 @@ final class AppModel {
     var errorMessage: String?
     var scanProgress: RepositoryScanProgress?
 
+    /// The `UserDefaults` key holding the path of the folder chosen last.
+    static let lastFolderKey = "lastScannedFolderPath"
+
     @ObservationIgnored private let scanner: RepositoryScanner
+    @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration = 0
 
-    init(scanner: RepositoryScanner = RepositoryScanner(policy: .standard)) {
+    /// `defaults` stores the last chosen folder; `nil` (the default, used by
+    /// tests) remembers nothing.
+    init(
+        scanner: RepositoryScanner = RepositoryScanner(policy: .standard),
+        defaults: UserDefaults? = nil
+    ) {
         self.scanner = scanner
+        self.defaults = defaults
+    }
+
+    /// Scans the folder chosen in an earlier session, if it still exists.
+    /// Does nothing once a folder has been chosen or a scan has started.
+    func restoreLastFolder() {
+        guard phase == .idle, catalogScan == nil, let defaults,
+              let path = defaults.string(forKey: Self.lastFolderKey)
+        else { return }
+
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else {
+            defaults.removeObject(forKey: Self.lastFolderKey)
+            return
+        }
+        selectFolder(URL(fileURLWithPath: path, isDirectory: true))
     }
 
     var selectedProject: ProjectScan? {
@@ -28,6 +55,7 @@ final class AppModel {
     }
 
     func selectFolder(_ folderURL: URL) {
+        defaults?.set(folderURL.standardizedFileURL.path, forKey: Self.lastFolderKey)
         catalogScan = nil
         selectedProjectID = nil
         scan(folderURL: folderURL)

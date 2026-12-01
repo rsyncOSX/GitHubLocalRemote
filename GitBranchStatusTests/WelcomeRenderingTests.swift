@@ -11,7 +11,7 @@ struct WelcomeRenderingTests {
         let renderer = ImageRenderer(
             content: ZStack {
                 Color(nsColor: .windowBackgroundColor)
-                ContentView()
+                ContentView(model: AppModel())
             }
             .environment(\.colorScheme, .light)
             .frame(width: 960, height: 620)

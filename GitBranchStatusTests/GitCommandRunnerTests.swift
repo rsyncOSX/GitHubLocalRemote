@@ -241,6 +241,92 @@ struct GitCommandRunnerTests {
         }
     }
 
+    // MARK: - Git location and hardening
+
+    @Test
+    func testPrefersHomebrewGitAndFallsBackToApplesGit() {
+        let all = Set(GitCommandRunner.candidateExecutablePaths)
+        #expect(GitCommandRunner.preferredExecutableURL(isExecutable: all.contains).path == "/opt/homebrew/bin/git")
+        #expect(
+            GitCommandRunner.preferredExecutableURL(isExecutable: { $0 == "/usr/local/bin/git" }).path
+                == "/usr/local/bin/git"
+        )
+        #expect(GitCommandRunner.preferredExecutableURL(isExecutable: { _ in false }).path == "/usr/bin/git")
+    }
+
+    @Test
+    func testRepositoryCannotEnableFSMonitorOrHooks() async throws {
+        let directory = try makeTemporaryRepository()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // The repository asks for a monitor program and a hook directory whose
+        // reference-transaction hook would leave a marker file.
+        let markerURL = directory.appendingPathComponent("hook-ran")
+        let hooksURL = directory.appendingPathComponent("hooks")
+        try FileManager.default.createDirectory(at: hooksURL, withIntermediateDirectories: true)
+        let hookURL = hooksURL.appendingPathComponent("reference-transaction")
+        try "#!/bin/sh\ntouch \"\(markerURL.path)\"\n".write(to: hookURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookURL.path)
+        let plain = GitCommandRunner(executableURL: runner.executableURL, baseEnvironment: [:])
+        _ = try await plain.run(["config", "core.hooksPath", hooksURL.path], in: directory)
+        _ = try await plain.run(["config", "core.fsmonitor", "/usr/bin/false"], in: directory)
+
+        #expect(try await runner.run(["config", "--get", "core.fsmonitor"], in: directory).output == "false")
+        #expect(try await runner.run(["config", "--get", "core.hooksPath"], in: directory).output == "/dev/null")
+
+        _ = try await runner.run(["update-ref", "refs/heads/probe", "HEAD"], in: directory)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    @Test
+    func testOptionalLocksAreOffAndUserConfigurationIsKept() async throws {
+        let directory = try makeTemporaryRepository()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["GIT_CONFIG_COUNT"] = "1"
+        environment["GIT_CONFIG_KEY_0"] = "user.name"
+        environment["GIT_CONFIG_VALUE_0"] = "Kept"
+        let configured = GitCommandRunner(executableURL: runner.executableURL, baseEnvironment: environment)
+
+        #expect(try await configured.run(["config", "--get", "user.name"], in: directory).output == "Kept")
+        #expect(try await configured.run(["config", "--get", "core.fsmonitor"], in: directory).output == "false")
+        let locks = try await configured.run(
+            ["-c", "alias.locks=!printf '%s' \"$GIT_OPTIONAL_LOCKS\"", "locks"],
+            in: directory
+        )
+        #expect(locks.output == "0")
+    }
+
+    @Test
+    func testAddingConfigurationAppendsAfterExistingEntries() {
+        let environment = GitCommandRunner.addingConfiguration(
+            [("a.b", "1"), ("c.d", "2")],
+            to: ["GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "x.y"]
+        )
+        #expect(environment["GIT_CONFIG_COUNT"] == "4")
+        #expect(environment["GIT_CONFIG_KEY_1"] == "x.y")
+        #expect(environment["GIT_CONFIG_KEY_2"] == "a.b")
+        #expect(environment["GIT_CONFIG_VALUE_3"] == "2")
+    }
+
+    private func makeTemporaryRepository() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitCommandRunnerHardening-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let setup = Process()
+        setup.executableURL = URL(fileURLWithPath: "/bin/sh")
+        setup.arguments = ["-c", """
+        git init --quiet && \
+        git -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false commit --allow-empty --quiet -m Initial
+        """]
+        setup.currentDirectoryURL = directory
+        try setup.run()
+        setup.waitUntilExit()
+        #expect(setup.terminationStatus == 0)
+        return directory
+    }
+
     private var repositoryURL: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

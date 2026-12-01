@@ -2,8 +2,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @State private var model = AppModel()
+    @State private var model: AppModel
     @State private var isChoosingFolder = false
+
+    /// The app remembers its folder in `UserDefaults.standard`; tests and
+    /// previews pass a model that remembers nothing.
+    init(model: AppModel = AppModel(defaults: .standard)) {
+        _model = State(initialValue: model)
+    }
 
     var body: some View {
         Group {
@@ -36,6 +42,9 @@ struct ContentView: View {
             case let .failure(error):
                 model.errorMessage = error.localizedDescription
             }
+        }
+        .task {
+            model.restoreLastFolder()
         }
         .fileDialogMessage("Choose the folder that contains your local Git projects.")
         .fileDialogConfirmationLabel("Scan Folder")
@@ -281,6 +290,7 @@ private struct ProjectSidebarRow: View {
 
     private var isHealthy: Bool {
         project.warningMessage == nil && !project.branches.isEmpty && project.attentionCount == 0
+            && !project.hasLocalChanges
     }
 
     private var remoteOnlySuffix: String {
@@ -314,6 +324,12 @@ private struct ProjectSidebarRow: View {
                 Text(summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if project.hasLocalChanges, let changes = project.localChanges {
+                    Label(changes.summary, systemImage: "pencil.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.vertical, 2)
@@ -406,6 +422,11 @@ private struct ProjectHeader: View {
                         )
                     }
                     .font(.callout)
+                    if project.hasLocalChanges, let changes = project.localChanges {
+                        Label("Uncommitted work: \(changes.summary)", systemImage: "pencil.circle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
                     if project.isShallowClone {
                         Label(
                             "Shallow clone — ahead and behind counts may be incomplete",
@@ -657,6 +678,6 @@ private struct NoProjectsView: View {
 }
 
 #Preview("Welcome") {
-    ContentView()
+    ContentView(model: AppModel())
         .frame(width: 960, height: 620)
 }

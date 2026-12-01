@@ -29,6 +29,17 @@ remote-ahead and clearly labeled as local-only or remote-only.
 If fetching fails, the app displays a warning and uses the cached remote
 references already present in the repository.
 
+Each project also shows uncommitted files and stashes, since a branch can be
+in sync with GitHub while work sits only in the working tree. The app
+remembers the last folder and scans it again at launch.
+
+Git is taken from Homebrew when installed (`/opt/homebrew/bin/git`, then
+`/usr/local/bin/git`), otherwise Apple's `/usr/bin/git`. Every command runs
+with `GIT_OPTIONAL_LOCKS=0`, `core.fsmonitor=false` and hooks disabled, so
+scanning does not rewrite a repository's index or run its monitor or hook
+programs. A repository's `core.sshCommand` and credential helper are still
+used for fetching, so per-project keys keep working.
+
 The app target explicitly sets `ENABLE_APP_SANDBOX = NO`.
 
 ## Build

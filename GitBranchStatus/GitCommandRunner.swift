@@ -30,15 +30,41 @@ struct GitCommandRunner: Sendable {
     /// configured one: batch mode never prompts, and a dead host fails fast.
     static let nonInteractiveSSHCommand = "ssh -oBatchMode=yes -oConnectTimeout=10"
 
-    private let executableURL: URL
+    /// Where Git is looked for, in order: Homebrew on Apple silicon, Homebrew
+    /// on Intel, then Apple's `/usr/bin/git`. An app started from Finder does
+    /// not inherit the shell's `PATH`, so the locations are listed explicitly.
+    static let candidateExecutablePaths = [
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+        "/usr/bin/git",
+    ]
+
+    /// Settings applied to every command, overriding the repository's own
+    /// configuration, so scanning a repository cannot run programs it names:
+    /// no file-system monitor and no hooks (a fetch runs the
+    /// reference-transaction hook when it updates references).
+    static let enforcedConfiguration: [(key: String, value: String)] = [
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ]
+
+    let executableURL: URL
     private let baseEnvironment: [String: String]
 
     init(
-        executableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
+        executableURL: URL = GitCommandRunner.preferredExecutableURL(),
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.executableURL = executableURL
         self.baseEnvironment = baseEnvironment
+    }
+
+    /// The first executable Git among `candidates`, or `/usr/bin/git`.
+    static func preferredExecutableURL(
+        candidates: [String] = candidateExecutablePaths,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> URL {
+        URL(fileURLWithPath: candidates.first(where: isExecutable) ?? "/usr/bin/git")
     }
 
     func run(
@@ -102,17 +128,41 @@ struct GitCommandRunner: Sendable {
     /// a per-repository key) must keep working, so network commands add
     /// ``nonInteractiveSSHCommand`` only when neither is configured.
     private var nonInteractiveEnvironment: [String: String] {
-        baseEnvironment.merging(
-            [
-                "GIT_TERMINAL_PROMPT": "0",
-                "GCM_INTERACTIVE": "Never",
-                "GIT_ASKPASS": "/usr/bin/false",
-                "SSH_ASKPASS": "/usr/bin/false",
-                // Makes ssh use the failing askpass instead of a terminal, so
-                // a custom SSH command cannot wait on a passphrase prompt.
-                "SSH_ASKPASS_REQUIRE": "force",
-            ],
-            uniquingKeysWith: { _, nonInteractiveValue in nonInteractiveValue }
+        Self.addingConfiguration(
+            Self.enforcedConfiguration,
+            to: baseEnvironment.merging(
+                [
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "GCM_INTERACTIVE": "Never",
+                    "GIT_ASKPASS": "/usr/bin/false",
+                    "SSH_ASKPASS": "/usr/bin/false",
+                    // Makes ssh use the failing askpass instead of a terminal, so
+                    // a custom SSH command cannot wait on a passphrase prompt.
+                    "SSH_ASKPASS_REQUIRE": "force",
+                    // Read-only commands such as `git status` must not take the
+                    // index lock or rewrite the index in the user's repository.
+                    "GIT_OPTIONAL_LOCKS": "0",
+                ],
+                uniquingKeysWith: { _, nonInteractiveValue in nonInteractiveValue }
+            )
         )
+    }
+
+    /// Appends `settings` to Git's `GIT_CONFIG_COUNT` environment entries,
+    /// keeping any the user already set. These act like `git -c` options, so
+    /// they win over repository configuration without changing the arguments.
+    static func addingConfiguration(
+        _ settings: [(key: String, value: String)],
+        to environment: [String: String]
+    ) -> [String: String] {
+        var environment = environment
+        var count = environment["GIT_CONFIG_COUNT"].flatMap { Int($0) }.map { max(0, $0) } ?? 0
+        for setting in settings {
+            environment["GIT_CONFIG_KEY_\(count)"] = setting.key
+            environment["GIT_CONFIG_VALUE_\(count)"] = setting.value
+            count += 1
+        }
+        environment["GIT_CONFIG_COUNT"] = String(count)
+        return environment
     }
 }

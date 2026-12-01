@@ -134,6 +134,9 @@ struct RepositoryScanner: Sendable {
 
     /// Bounds the one-time `git --version` check that precedes a scan.
     private static let gitAvailabilityTimeout: Duration = .seconds(20)
+    /// Bounds `git status` and `git stash list`, which are local but can be
+    /// slow in a very large working tree.
+    private static let localStatusTimeout: Duration = .seconds(20)
 
     private let git: GitCommandRunner
     private let policy: RepositoryScanPolicy
@@ -638,6 +641,7 @@ struct RepositoryScanner: Sendable {
             }
 
             let isShallow = await isShallowClone(repositoryURL)
+            let changes = try await localChanges(in: repositoryURL)
             return ProjectScan(
                 id: repositoryURL.standardizedFileURL.path,
                 name: repositoryURL.lastPathComponent,
@@ -652,7 +656,8 @@ struct RepositoryScanner: Sendable {
                         ? nil
                         : comparisonWarnings.joined(separator: "\n"),
                 ]),
-                isShallowClone: isShallow
+                isShallowClone: isShallow,
+                localChanges: changes
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -700,6 +705,39 @@ struct RepositoryScanner: Sendable {
             }
         }
         return (rows, malformedLines)
+    }
+
+    /// Counts uncommitted files and stashes. `GIT_OPTIONAL_LOCKS=0` (set by
+    /// the runner) keeps `status` from writing the index. Returns `nil` when
+    /// either count is unavailable, rather than reporting a clean tree.
+    private func localChanges(in repositoryURL: URL) async throws -> LocalChanges? {
+        do {
+            // NUL-separated with renames off, so each entry is exactly one path.
+            let status = try await git.run(
+                ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=dirty"],
+                in: repositoryURL,
+                timeout: Self.localStatusTimeout
+            ).output
+            let entries = status.split(separator: "\0").filter { !$0.isEmpty }
+            let untracked = entries.count { $0.hasPrefix("??") }
+
+            let stashes = try await git.run(
+                ["stash", "list", "--format=%H"],
+                in: repositoryURL,
+                timeout: Self.localStatusTimeout
+            ).output
+            let stashCount = stashes.split(whereSeparator: \.isNewline).count
+
+            return LocalChanges(
+                changedFileCount: entries.count - untracked,
+                untrackedFileCount: untracked,
+                stashCount: stashCount
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
     }
 
     /// In a shallow clone `rev-list` sees truncated history, so ahead and

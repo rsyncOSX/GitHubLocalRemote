@@ -168,7 +168,7 @@ struct ModelsTests {
 
     @MainActor
     @Test
-    func testScannerFinishesEachRepositoryBeforeCheckingTheNext() async throws {
+    func testScannerWithOneSlotChecksRepositoriesInOrder() async throws {
         let fileManager = FileManager.default
         let folderURL = fileManager.temporaryDirectory
             .appendingPathComponent("GitBranchStatusTests-\(UUID().uuidString)")
@@ -182,7 +182,9 @@ struct ModelsTests {
         try await Self.createGitHubRepository(at: secondRepositoryURL)
 
         var receivedProgress: [RepositoryScanProgress] = []
-        _ = try await RepositoryScanner(fetchTimeout: .milliseconds(10)).scan(
+        _ = try await RepositoryScanner(
+            policy: RepositoryScanPolicy(fetchTimeout: .milliseconds(10), maxConcurrentRepositories: 1)
+        ).scan(
             folderURL: folderURL
         ) { progress in
             receivedProgress.append(progress)
@@ -195,9 +197,8 @@ struct ModelsTests {
                     gitRepositoryCount: 2,
                     candidateDirectoryCount: 2
                 ),
-                .checking(repositoryName: "First", number: 1, total: 2),
-                .finished(repositoryName: "First", number: 1, total: 2),
-                .checking(repositoryName: "Second", number: 2, total: 2),
+                .checking(repositoryNames: ["First"], completed: 0, total: 2),
+                .checking(repositoryNames: ["Second"], completed: 1, total: 2),
                 .finished(repositoryName: "Second", number: 2, total: 2),
             ])
     }
@@ -320,7 +321,9 @@ struct ModelsTests {
         )
 
         var receivedProgress: [RepositoryScanProgress] = []
-        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10)).scan(
+        let result = try await RepositoryScanner(
+            policy: RepositoryScanPolicy(fetchTimeout: .milliseconds(10), maxConcurrentRepositories: 1)
+        ).scan(
             folderURL: folderURL
         ) { progress in
             receivedProgress.append(progress)
@@ -337,9 +340,8 @@ struct ModelsTests {
                     gitRepositoryCount: 3,
                     candidateDirectoryCount: 4
                 ),
-                .checking(repositoryName: "Nested", number: 1, total: 2),
-                .finished(repositoryName: "Nested", number: 1, total: 2),
-                .checking(repositoryName: "TopLevel", number: 2, total: 2),
+                .checking(repositoryNames: ["Nested"], completed: 0, total: 2),
+                .checking(repositoryNames: ["TopLevel"], completed: 1, total: 2),
                 .finished(repositoryName: "TopLevel", number: 2, total: 2),
             ])
     }
@@ -347,9 +349,14 @@ struct ModelsTests {
     @Test
     func testRepositoryScanProgressDescribesCurrentAndFinishedChecks() {
         let checking = RepositoryScanProgress.checking(
-            repositoryName: "GitBranchStatus",
-            number: 2,
+            repositoryNames: ["GitBranchStatus"],
+            completed: 2,
             total: 5
+        )
+        let checkingMany = RepositoryScanProgress.checking(
+            repositoryNames: ["A", "B", "C", "D", "E"],
+            completed: 0,
+            total: 9
         )
         let finished = RepositoryScanProgress.finished(
             repositoryName: "GitBranchStatus",
@@ -357,7 +364,8 @@ struct ModelsTests {
             total: 5
         )
 
-        #expect(checking.message == "Checking GitBranchStatus (2 of 5)…")
+        #expect(checking.message == "Checking GitBranchStatus (2 of 5 done)…")
+        #expect(checkingMany.message == "Checking A, B, C and 2 more (0 of 9 done)…")
         #expect(!(checking.isFinished))
         #expect(finished.message == "Finished GitBranchStatus (2 of 5)")
         #expect(finished.isFinished)
@@ -590,7 +598,7 @@ struct ModelsTests {
         try FileManager.default.removeItem(at: releaseURL)
         model.rescan()
         try await waitUntil(timeout: .seconds(5)) {
-            model.scanProgress == .checking(repositoryName: "Second", number: 2, total: 2)
+            model.scanProgress == .checking(repositoryNames: ["Second"], completed: 1, total: 2)
         }
 
         #expect(model.catalogScan?.projects.map(\.name) == ["First", "Second"])
@@ -853,6 +861,230 @@ struct ModelsTests {
         #expect(project.attentionCount == 1)
         #expect(project.localBranchCount == 1)
         #expect(project.remoteOnlyCount == 1)
+    }
+
+    // MARK: - Review fixes 2, 7, 10
+
+    @MainActor
+    @Test
+    func testBranchTrackingAnotherRemoteIsComparedWithThatRemote() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusOtherRemote-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        let git = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+        let branchName = try await git.run(["symbolic-ref", "--short", "HEAD"], in: repositoryURL).output
+        let first = try await git.run(["rev-parse", "HEAD"], in: repositoryURL).output
+        _ = try await git.run(
+            ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "Second"],
+            in: repositoryURL
+        )
+
+        // A fork: the branch tracks upstream/<branch> (same commit), while
+        // origin/<branch> is one commit behind and must not be used.
+        _ = try await git.run(
+            ["remote", "add", "upstream", "https://github.com/canonical/repository.git"],
+            in: repositoryURL
+        )
+        _ = try await git.run(["update-ref", "refs/remotes/upstream/\(branchName)", "HEAD"], in: repositoryURL)
+        _ = try await git.run(["update-ref", "refs/remotes/origin/\(branchName)", first], in: repositoryURL)
+        _ = try await git.run(["config", "branch.\(branchName).remote", "upstream"], in: repositoryURL)
+        _ = try await git.run(["config", "branch.\(branchName).merge", "refs/heads/\(branchName)"], in: repositoryURL)
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+        let project = try #require(result.projects.first)
+        #expect(project.remoteName == "origin")
+
+        let rows = project.branches.filter { $0.name == branchName }
+        let local = try #require(rows.first { $0.localOID != nil })
+        #expect(local.status == .inSync)
+        #expect(local.upstreamRemoteName == "upstream")
+        #expect(local.upstreamName == branchName)
+        #expect(local.tracksOtherRemote)
+
+        // origin/<branch> is not this branch's counterpart, so it is listed on its own.
+        let remoteOnly = try #require(rows.first { $0.isRemoteOnly })
+        #expect(remoteOnly.remoteOID == first)
+        #expect(Set(project.branches.map(\.id)).count == project.branches.count)
+    }
+
+    @MainActor
+    @Test
+    func testRepositoriesWithoutAGitHubRemoteAreCounted() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusOtherHost-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        try await Self.createGitHubRepository(at: rootURL.appendingPathComponent("OnGitHub"))
+        try await Self.createGitRepository(
+            at: rootURL.appendingPathComponent("OnGitLab"),
+            remoteURL: "https://gitlab.com/example/project.git"
+        )
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+
+        #expect(result.projects.map(\.name) == ["OnGitHub"])
+        #expect(result.otherHostRepositories.map(\.lastPathComponent) == ["OnGitLab"])
+        #expect(result.skippedRepositories.isEmpty)
+
+        let merged = CatalogScan.merging(result, into: nil)
+        #expect(merged.otherHostRepositories == result.otherHostRepositories)
+    }
+
+    @MainActor
+    @Test
+    func testMalformedReferenceLineDoesNotHideOtherBranches() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusMalformed-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        _ = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+
+        // Real Git, plus one unexpected line in each for-each-ref listing.
+        let scriptURL = rootURL.appendingPathComponent("git-fixture.sh")
+        try Self.writeExecutable(to: scriptURL, script: """
+        #!/bin/sh
+        if [ "$1" = "for-each-ref" ]; then
+            /usr/bin/git "$@" || exit $?
+            echo "unexpected"
+            exit 0
+        fi
+        exec /usr/bin/git "$@"
+        """)
+
+        let result = try await RepositoryScanner(
+            fetchTimeout: .milliseconds(10),
+            git: GitCommandRunner(executableURL: scriptURL)
+        ).scan(folderURL: rootURL, progress: { _ in })
+
+        let project = try #require(result.projects.first)
+        #expect(project.branches.count == 1)
+        #expect(project.warning?.contains("Ignored 2 unreadable branch records") == true)
+    }
+
+    @MainActor
+    @Test
+    func testShallowCloneIsFlagged() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusShallow-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let sourceURL = rootURL.appendingPathComponent(".source")
+        let git = try await Self.createCommittedGitHubRepository(at: sourceURL)
+        _ = try await git.run(
+            ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "Second"],
+            in: sourceURL
+        )
+
+        let shallowURL = rootURL.appendingPathComponent("Shallow")
+        _ = try await git.run(
+            ["clone", "--quiet", "--depth", "1", "file://\(sourceURL.path)", shallowURL.path],
+            in: rootURL
+        )
+        _ = try await git.run(
+            ["remote", "set-url", "origin", "https://github.com/example/shallow.git"],
+            in: shallowURL
+        )
+        try await Self.createGitHubRepository(at: rootURL.appendingPathComponent("Full"))
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+
+        let shallow = try #require(result.projects.first { $0.name == "Shallow" })
+        let full = try #require(result.projects.first { $0.name == "Full" })
+        #expect(shallow.isShallowClone)
+        #expect(!full.isShallowClone)
+    }
+
+    // MARK: - Concurrent scanning
+
+    @MainActor
+    @Test
+    func testScannerChecksRepositoriesConcurrentlyUpToTheLimit() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusConcurrent-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        for name in ["A", "B", "C", "D", "E"] {
+            try Self.createSyntheticRepository(named: name, in: rootURL)
+        }
+
+        // Each fetch registers itself, records how many fetches are running,
+        // waits a moment and leaves.
+        let activeURL = rootURL.appendingPathComponent(".active")
+        let logURL = rootURL.appendingPathComponent(".concurrency.log")
+        try FileManager.default.createDirectory(at: activeURL, withIntermediateDirectories: true)
+        let scriptURL = rootURL.appendingPathComponent("git-fixture.sh")
+        try Self.writeExecutable(to: scriptURL, script: """
+        #!/bin/sh
+        if [ "$1" = "remote" ]; then
+            if [ "$2" = "get-url" ]; then echo "https://github.com/example/repo.git"; else echo "origin"; fi
+            exit 0
+        fi
+        if [ "$1" = "fetch" ]; then
+            touch "\(activeURL.path)/$$"
+            ls "\(activeURL.path)" | wc -l >> "\(logURL.path)"
+            /bin/sleep 0.4
+            rm "\(activeURL.path)/$$"
+        fi
+        exit 0
+        """)
+
+        let result = try await RepositoryScanner(
+            policy: RepositoryScanPolicy(fetchTimeout: .seconds(10), maxConcurrentRepositories: 2),
+            git: GitCommandRunner(executableURL: scriptURL)
+        ).scan(folderURL: rootURL, progress: { _ in })
+
+        let counts = try String(contentsOf: logURL, encoding: .utf8)
+            .split(whereSeparator: \.isWhitespace)
+            .compactMap { Int($0) }
+        #expect(counts.count == 5)
+        // Never more than the limit, and the limit is used, so fetches overlap.
+        #expect(counts.max() == 2)
+        #expect(result.projects.map(\.name) == ["A", "B", "C", "D", "E"])
+    }
+
+    @MainActor
+    @Test
+    func testConcurrentResultsKeepSortedOrderWhateverFinishesFirst() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusConcurrentOrder-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        try Self.createSyntheticRepository(named: "Alpha", in: rootURL)
+        try Self.createSyntheticRepository(named: "Beta", in: rootURL)
+
+        // Alpha is slow, so Beta finishes first.
+        let scriptURL = rootURL.appendingPathComponent("git-fixture.sh")
+        try Self.writeExecutable(to: scriptURL, script: """
+        #!/bin/sh
+        if [ "$1" = "remote" ]; then
+            if [ "$2" = "get-url" ]; then echo "https://github.com/example/repo.git"; else echo "origin"; fi
+            exit 0
+        fi
+        if [ "$1" = "fetch" ]; then
+            case "$PWD" in *Alpha) /bin/sleep 0.4 ;; esac
+        fi
+        exit 0
+        """)
+
+        var updates: [CatalogScan] = []
+        var progress: [RepositoryScanProgress] = []
+        let result = try await RepositoryScanner(
+            policy: RepositoryScanPolicy(fetchTimeout: .seconds(10)),
+            git: GitCommandRunner(executableURL: scriptURL)
+        ).scan(
+            folderURL: rootURL,
+            progress: { progress.append($0) },
+            update: { updates.append($0) }
+        )
+
+        #expect(updates.map { $0.projects.map(\.name) } == [["Beta"], ["Alpha", "Beta"]])
+        #expect(result.projects.map(\.name) == ["Alpha", "Beta"])
+        #expect(progress.suffix(3) == [
+            .checking(repositoryNames: ["Alpha", "Beta"], completed: 0, total: 2),
+            .checking(repositoryNames: ["Alpha"], completed: 1, total: 2),
+            .finished(repositoryName: "Alpha", number: 2, total: 2),
+        ])
+    }
+
+    @Test
+    func testScanPolicyKeepsAtLeastOneSlot() {
+        #expect(RepositoryScanPolicy.standard.maxConcurrentRepositories == 6)
+        #expect(RepositoryScanPolicy(fetchTimeout: .seconds(1), maxConcurrentRepositories: 0)
+            .maxConcurrentRepositories == 1)
     }
 
     private static func catalog(_ folderURL: URL, projects: [ProjectScan]) -> CatalogScan {

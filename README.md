@@ -21,7 +21,8 @@ remote-ahead and clearly labeled as local-only or remote-only.
 2. The app recursively checks every visible subfolder for a `.git` directory.
 3. Before scanning, it qualifies repositories with a `github.com` remote,
    preferring `origin`, and reports how many it found.
-4. It runs `git fetch --prune` for that remote.
+4. It runs `git fetch --prune` for that remote, checking up to six
+   repositories at a time so a few slow hosts do not hold up the rest.
 5. It compares local and remote branch commit graphs with
    `git rev-list --left-right --count`.
 

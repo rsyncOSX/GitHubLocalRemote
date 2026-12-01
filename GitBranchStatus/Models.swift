@@ -13,7 +13,10 @@ enum RepositoryScanProgress: Equatable, Sendable {
         gitRepositoryCount: Int,
         candidateDirectoryCount: Int
     )
-    case checking(repositoryName: String, number: Int, total: Int)
+    /// Repositories being checked right now, in scan order, and how many of
+    /// `total` are already done.
+    case checking(repositoryNames: [String], completed: Int, total: Int)
+    /// The last repository finished; `number` is how many are done.
     case finished(repositoryName: String, number: Int, total: Int)
 
     var message: String {
@@ -22,8 +25,8 @@ enum RepositoryScanProgress: Equatable, Sendable {
             "Finding Git repositories…"
         case let .foundRepositories(githubCount, gitCount, directoryCount):
             "Found \(githubCount) GitHub \(Self.repositoryLabel(for: githubCount)) among \(gitCount) Git \(Self.repositoryLabel(for: gitCount)) in \(directoryCount) \(Self.folderLabel(for: directoryCount))."
-        case let .checking(repositoryName, number, total):
-            "Checking \(repositoryName) (\(number) of \(total))…"
+        case let .checking(repositoryNames, completed, total):
+            "Checking \(Self.nameList(repositoryNames)) (\(completed) of \(total) done)…"
         case let .finished(repositoryName, number, total):
             "Finished \(repositoryName) (\(number) of \(total))"
         }
@@ -34,6 +37,12 @@ enum RepositoryScanProgress: Equatable, Sendable {
             return true
         }
         return false
+    }
+
+    /// At most three names, then a count, so the status line stays short.
+    private static func nameList(_ names: [String]) -> String {
+        let shown = names.prefix(3).joined(separator: ", ")
+        return names.count > 3 ? "\(shown) and \(names.count - 3) more" : shown
     }
 
     private static func repositoryLabel(for count: Int) -> String {

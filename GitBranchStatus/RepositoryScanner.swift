@@ -33,6 +33,14 @@ struct RepositoryScanPolicy: Sendable {
     static let standard = RepositoryScanPolicy(fetchTimeout: .seconds(45))
 
     let fetchTimeout: Duration
+    /// How many repositories are fetched and compared at the same time, so a
+    /// few slow hosts do not hold up the rest of the scan.
+    let maxConcurrentRepositories: Int
+
+    init(fetchTimeout: Duration, maxConcurrentRepositories: Int = 6) {
+        self.fetchTimeout = fetchTimeout
+        self.maxConcurrentRepositories = max(1, maxConcurrentRepositories)
+    }
 }
 
 /// Resolves an SSH host alias (for example `github.com-work` from
@@ -153,14 +161,14 @@ struct RepositoryScanner: Sendable {
         progress: @escaping @MainActor @Sendable (RepositoryScanProgress) -> Void,
         update: @escaping @MainActor @Sendable (CatalogScan) -> Void = { _ in }
     ) async throws -> CatalogScan {
-        try await scanSynchronously(
+        try await performScan(
             folderURL: folderURL,
             progress: progress,
             update: update
         )
     }
 
-    private func scanSynchronously(
+    private func performScan(
         folderURL: URL,
         progress: @escaping @MainActor @Sendable (RepositoryScanProgress) -> Void,
         update: @escaping @MainActor @Sendable (CatalogScan) -> Void
@@ -251,46 +259,75 @@ struct RepositoryScanner: Sendable {
         )
         await Task.yield()
 
-        var projects: [ProjectScan] = []
-        for (offset, repository) in qualifiedRepositories.enumerated() {
-            try Task.checkCancellation()
+        // Repositories are checked concurrently, at most
+        // `maxConcurrentRepositories` at a time. Results are stored by position
+        // so partial and final catalogs keep the sorted order whatever order
+        // the checks finish in.
+        let total = qualifiedRepositories.count
+        var results = [ProjectScan?](repeating: nil, count: total)
+        var inFlight: [Int: String] = [:]
+        var completed = 0
 
-            let repositoryNumber = offset + 1
-            await progress(
-                .checking(
-                    repositoryName: repository.url.lastPathComponent,
-                    number: repositoryNumber,
-                    total: qualifiedRepositories.count
-                )
+        func checkingProgress() -> RepositoryScanProgress {
+            .checking(
+                repositoryNames: inFlight.sorted { $0.key < $1.key }.map(\.value),
+                completed: completed,
+                total: total
             )
-
-            let project = try await scanRepository(
-                at: repository.url,
-                remoteName: repository.remoteName,
-                remote: repository.remote
-            )
-            projects.append(project)
-            await update(
-                catalogScan(
-                    folderURL: folderURL,
-                    candidateDirectoryCount: candidateDirectoryCount,
-                    gitRepositoryCount: gitRepositories.count,
-                    githubRepositoryCount: qualifiedRepositories.count,
-                    projects: projects,
-                    skippedRepositories: skippedRepositories,
-                    otherHostRepositories: otherHostRepositories
-                )
-            )
-
-            await progress(
-                .finished(
-                    repositoryName: repository.url.lastPathComponent,
-                    number: repositoryNumber,
-                    total: qualifiedRepositories.count
-                )
-            )
-            await Task.yield()
         }
+
+        try await withThrowingTaskGroup(of: (Int, ProjectScan).self) { group in
+            var nextIndex = 0
+            func startNext() -> Bool {
+                guard nextIndex < total else { return false }
+                let index = nextIndex
+                let repository = qualifiedRepositories[index]
+                nextIndex += 1
+                inFlight[index] = repository.url.lastPathComponent
+                group.addTask {
+                    let project = try await scanRepository(
+                        at: repository.url,
+                        remoteName: repository.remoteName,
+                        remote: repository.remote
+                    )
+                    return (index, project)
+                }
+                return true
+            }
+
+            while inFlight.count < policy.maxConcurrentRepositories, startNext() {}
+            if !inFlight.isEmpty {
+                await progress(checkingProgress())
+            }
+
+            while let (index, project) = try await group.next() {
+                try Task.checkCancellation()
+
+                results[index] = project
+                let finishedName = inFlight.removeValue(forKey: index) ?? project.name
+                completed += 1
+                _ = startNext()
+
+                await update(
+                    catalogScan(
+                        folderURL: folderURL,
+                        candidateDirectoryCount: candidateDirectoryCount,
+                        gitRepositoryCount: gitRepositories.count,
+                        githubRepositoryCount: total,
+                        projects: results.compactMap { $0 },
+                        skippedRepositories: skippedRepositories,
+                        otherHostRepositories: otherHostRepositories
+                    )
+                )
+                await progress(
+                    inFlight.isEmpty
+                        ? .finished(repositoryName: finishedName, number: completed, total: total)
+                        : checkingProgress()
+                )
+                await Task.yield()
+            }
+        }
+        let projects = results.compactMap { $0 }
 
         return catalogScan(
             folderURL: folderURL,

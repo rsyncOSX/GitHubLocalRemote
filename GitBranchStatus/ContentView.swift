@@ -215,6 +215,9 @@ private struct ProjectSidebar: View {
                     if !scan.skippedRepositories.isEmpty {
                         SkippedRepositoriesLabel(repositories: scan.skippedRepositories)
                     }
+                    if !scan.otherHostRepositories.isEmpty {
+                        OtherHostRepositoriesLabel(repositories: scan.otherHostRepositories)
+                    }
                     Text(scan.folderURL.path)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -228,6 +231,27 @@ private struct ProjectSidebar: View {
             }
         }
         .navigationTitle("Projects")
+    }
+}
+
+/// Repositories that were found but not listed because no remote is on
+/// github.com, so they do not silently disappear from the summary.
+private struct OtherHostRepositoriesLabel: View {
+    let repositories: [URL]
+
+    private var details: String {
+        repositories.map(\.path).joined(separator: "\n")
+    }
+
+    var body: some View {
+        Label(
+            "\(repositories.count) without a github.com remote",
+            systemImage: "network.slash"
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .help(details)
+        .accessibilityHint(details)
     }
 }
 
@@ -382,6 +406,14 @@ private struct ProjectHeader: View {
                         )
                     }
                     .font(.callout)
+                    if project.isShallowClone {
+                        Label(
+                            "Shallow clone — ahead and behind counts may be incomplete",
+                            systemImage: "square.stack.3d.down.right"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
@@ -488,16 +520,22 @@ private struct BranchTable: View {
     var body: some View {
         Table(branches) {
             TableColumn("Branch") { branch in
-                if branch.tracksDifferentlyNamedBranch, let upstreamName = branch.upstreamName {
+                if branch.tracksDifferentlyNamedBranch || branch.tracksOtherRemote,
+                   let upstreamName = branch.upstreamName {
+                    let upstream = "\(branch.upstreamRemoteName ?? remoteName)/\(upstreamName)"
                     VStack(alignment: .leading, spacing: 1) {
                         Text(branch.name)
                             .lineLimit(1)
-                        Text("tracks \(remoteName)/\(upstreamName)")
+                        Text("tracks \(upstream)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    .help("\(branch.name) tracks \(remoteName)/\(upstreamName)")
+                    .help(
+                        branch.tracksOtherRemote
+                            ? "\(branch.name) tracks \(upstream). It is compared with the last fetched state of \(branch.upstreamRemoteName ?? ""), which this scan does not refresh."
+                            : "\(branch.name) tracks \(upstream)"
+                    )
                 } else {
                     Text(branch.name)
                         .lineLimit(1)
@@ -610,6 +648,9 @@ private struct NoProjectsView: View {
         } actions: {
             if !scan.skippedRepositories.isEmpty {
                 SkippedRepositoriesLabel(repositories: scan.skippedRepositories)
+            }
+            if !scan.otherHostRepositories.isEmpty {
+                OtherHostRepositoriesLabel(repositories: scan.otherHostRepositories)
             }
         }
     }

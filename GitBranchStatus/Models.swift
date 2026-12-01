@@ -116,8 +116,12 @@ struct BranchRecord: Identifiable, Equatable, Sendable {
     let remoteOID: String?
     let aheadCount: Int?
     let behindCount: Int?
-    /// The configured upstream branch on the scanned remote, if any.
+    /// The configured upstream branch, if any. It is on the scanned remote
+    /// unless ``upstreamRemoteName`` names another one.
     var upstreamName: String? = nil
+    /// The remote of the configured upstream when it is not the scanned
+    /// remote, for example `upstream` in a fork whose scanned remote is `origin`.
+    var upstreamRemoteName: String? = nil
     /// True when the configured upstream no longer exists on the remote.
     var upstreamIsMissing = false
 
@@ -135,6 +139,12 @@ struct BranchRecord: Identifiable, Equatable, Sendable {
     var tracksDifferentlyNamedBranch: Bool {
         guard let upstreamName else { return false }
         return upstreamName != name
+    }
+
+    /// True when the branch is compared with its upstream on another remote,
+    /// whose cached reference the scan does not refresh.
+    var tracksOtherRemote: Bool {
+        upstreamRemoteName != nil
     }
 
     var localShortOID: String {
@@ -176,6 +186,8 @@ struct ProjectScan: Identifiable, Equatable, Sendable {
     let branches: [BranchRecord]
     let fetchedAt: Date
     let warning: String?
+    /// Ahead and behind counts may be incomplete in a shallow clone.
+    var isShallowClone = false
 
     /// A normalized warning suitable for presentation. Keeping this check at
     /// the model boundary prevents an empty diagnostic from being rendered as
@@ -222,6 +234,9 @@ struct CatalogScan: Equatable, Sendable {
     let projects: [ProjectScan]
     let scannedAt: Date
     var skippedRepositories: [SkippedRepository] = []
+    /// Git repositories with no remote on github.com (none at all, or only
+    /// GitLab, GitHub Enterprise and similar hosts).
+    var otherHostRepositories: [URL] = []
 
     /// Applies a partial result from a rescan of the same folder to the
     /// previous catalog, so projects not yet rescanned stay visible (and
@@ -246,7 +261,8 @@ struct CatalogScan: Equatable, Sendable {
             githubRepositoryCount: partial.githubRepositoryCount,
             projects: projects,
             scannedAt: partial.scannedAt,
-            skippedRepositories: partial.skippedRepositories
+            skippedRepositories: partial.skippedRepositories,
+            otherHostRepositories: partial.otherHostRepositories
         )
     }
 }

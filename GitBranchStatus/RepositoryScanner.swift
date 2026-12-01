@@ -108,10 +108,20 @@ struct RepositoryScanner: Sendable {
         case failed(String)
     }
 
+    /// An upstream configured on a remote other than the scanned one.
+    private struct OtherRemoteUpstream {
+        let remoteName: String
+        let branchName: String
+        let reference: String
+    }
+
     private struct LocalBranch {
         let oid: String
         /// The upstream branch name on the scanned remote, when one is configured.
         let upstreamBranch: String?
+        /// The upstream when it is on another remote. The branch is then
+        /// compared with it, not with the same-named branch on the scanned remote.
+        let otherRemoteUpstream: OtherRemoteUpstream?
     }
 
     /// Bounds the one-time `git --version` check that precedes a scan.
@@ -213,6 +223,7 @@ struct RepositoryScanner: Sendable {
 
         var qualifiedRepositories: [QualifiedRepository] = []
         var skippedRepositories: [SkippedRepository] = []
+        var otherHostRepositories: [URL] = []
         var resolvedSSHHosts: [String: String?] = [:]
         for repositoryURL in gitRepositories {
             try Task.checkCancellation()
@@ -223,7 +234,7 @@ struct RepositoryScanner: Sendable {
                     QualifiedRepository(url: repositoryURL, remoteName: name, remote: remote)
                 )
             case .notGitHub:
-                continue
+                otherHostRepositories.append(repositoryURL)
             case let .failed(reason):
                 skippedRepositories.append(
                     SkippedRepository(directoryURL: repositoryURL, reason: reason)
@@ -266,7 +277,8 @@ struct RepositoryScanner: Sendable {
                     gitRepositoryCount: gitRepositories.count,
                     githubRepositoryCount: qualifiedRepositories.count,
                     projects: projects,
-                    skippedRepositories: skippedRepositories
+                    skippedRepositories: skippedRepositories,
+                    otherHostRepositories: otherHostRepositories
                 )
             )
 
@@ -286,7 +298,8 @@ struct RepositoryScanner: Sendable {
             gitRepositoryCount: gitRepositories.count,
             githubRepositoryCount: qualifiedRepositories.count,
             projects: projects,
-            skippedRepositories: skippedRepositories
+            skippedRepositories: skippedRepositories,
+            otherHostRepositories: otherHostRepositories
         )
     }
 
@@ -296,7 +309,8 @@ struct RepositoryScanner: Sendable {
         gitRepositoryCount: Int,
         githubRepositoryCount: Int,
         projects: [ProjectScan],
-        skippedRepositories: [SkippedRepository]
+        skippedRepositories: [SkippedRepository],
+        otherHostRepositories: [URL]
     ) -> CatalogScan {
         CatalogScan(
             folderURL: folderURL,
@@ -305,7 +319,8 @@ struct RepositoryScanner: Sendable {
             githubRepositoryCount: githubRepositoryCount,
             projects: projects,
             scannedAt: Date(),
-            skippedRepositories: skippedRepositories
+            skippedRepositories: skippedRepositories,
+            otherHostRepositories: otherHostRepositories
         )
     }
 
@@ -450,66 +465,113 @@ struct RepositoryScanner: Sendable {
 
         do {
             let remotePrefix = "refs/remotes/\(remoteName)/"
-            let localBranches = try await references(
+            let localRecords = try await references(
                 arguments: [
                     "for-each-ref",
                     // The full refname is used: the short form becomes
                     // "heads/<name>" when a tag shares the branch name.
-                    "--format=%(refname)%09%(upstream)%09%(objectname)",
+                    "--format=%(refname)%09%(upstream)%09%(upstream:remotename)%09%(objectname)",
                     "refs/heads/",
                 ],
-                fieldCount: 3,
+                fieldCount: 4,
                 in: repositoryURL
             )
-            .reduce(into: [String: LocalBranch]()) { branches, fields in
-                let upstream = fields[1]
-                branches[Self.removing("refs/heads/", from: fields[0])] = LocalBranch(
-                    oid: fields[2],
-                    upstreamBranch: upstream.hasPrefix(remotePrefix)
-                        ? Self.removing(remotePrefix, from: upstream)
+            let localBranches = localRecords.rows
+                .reduce(into: [String: LocalBranch]()) { branches, fields in
+                    let upstream = fields[1]
+                    let upstreamRemote = fields[2]
+                    let upstreamRemotePrefix = "refs/remotes/\(upstreamRemote)/"
+                    // An upstream on another remote (for example a fork's
+                    // "upstream") must not be replaced by the same-named
+                    // branch on the scanned remote.
+                    let otherRemoteUpstream: OtherRemoteUpstream? =
+                        !upstreamRemote.isEmpty && upstreamRemote != remoteName
+                            && upstream.hasPrefix(upstreamRemotePrefix)
+                        ? OtherRemoteUpstream(
+                            remoteName: upstreamRemote,
+                            branchName: Self.removing(upstreamRemotePrefix, from: upstream),
+                            reference: upstream
+                        )
                         : nil
-                )
-            }
-            let remoteReferences = try await references(
+                    branches[Self.removing("refs/heads/", from: fields[0])] = LocalBranch(
+                        oid: fields[3],
+                        upstreamBranch: otherRemoteUpstream == nil && upstream.hasPrefix(remotePrefix)
+                            ? Self.removing(remotePrefix, from: upstream)
+                            : nil,
+                        otherRemoteUpstream: otherRemoteUpstream
+                    )
+                }
+            let remoteRecords = try await references(
                 arguments: [
                     "for-each-ref",
                     "--format=%(refname)%09%(objectname)",
-                    remotePrefix,
+                    "refs/remotes/",
                 ],
                 fieldCount: 2,
                 in: repositoryURL
             )
-            .reduce(into: [String: String]()) { references, fields in
-                let name = Self.removing(remotePrefix, from: fields[0])
-                if name != "HEAD" {
-                    references[name] = fields[1]
+            let allRemoteReferences = remoteRecords.rows
+                .reduce(into: [String: String]()) { references, fields in
+                    references[fields[0]] = fields[1]
                 }
-            }
+            let remoteReferences = allRemoteReferences
+                .reduce(into: [String: String]()) { references, entry in
+                    guard entry.key.hasPrefix(remotePrefix) else { return }
+                    let name = Self.removing(remotePrefix, from: entry.key)
+                    if name != "HEAD" {
+                        references[name] = entry.value
+                    }
+                }
 
             var branches: [BranchRecord] = []
             var comparisonWarnings: [String] = []
             var pairedRemoteBranches = Set<String>()
 
+            let malformedCount = localRecords.malformedLines.count + remoteRecords.malformedLines.count
+            if malformedCount > 0 {
+                comparisonWarnings.append(
+                    "Ignored \(malformedCount) unreadable branch record\(malformedCount == 1 ? "" : "s") from Git."
+                )
+            }
+
             let localNames = localBranches.keys
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             for name in localNames {
                 let local = localBranches[name]!
-                // A configured upstream on this remote wins; otherwise the
-                // remote branch with the same name is the counterpart.
-                let remoteBranch = local.upstreamBranch ?? name
-                let remoteOID = remoteReferences[remoteBranch]
-                if remoteOID != nil {
-                    pairedRemoteBranches.insert(remoteBranch)
+                let comparison: (branch: BranchRecord, warning: String?)
+                if let other = local.otherRemoteUpstream {
+                    // Compared with the cached reference of the other remote,
+                    // which this scan does not fetch.
+                    let upstreamOID = allRemoteReferences[other.reference]
+                    comparison = try await compare(
+                        id: "\(repositoryURL.standardizedFileURL.path)#\(name)",
+                        branchName: name,
+                        upstreamName: other.branchName,
+                        upstreamRemoteName: other.remoteName,
+                        upstreamIsMissing: upstreamOID == nil,
+                        localOID: local.oid,
+                        remoteOID: upstreamOID,
+                        repositoryURL: repositoryURL
+                    )
+                } else {
+                    // A configured upstream on this remote wins; otherwise the
+                    // remote branch with the same name is the counterpart.
+                    let remoteBranch = local.upstreamBranch ?? name
+                    let remoteOID = remoteReferences[remoteBranch]
+                    if remoteOID != nil {
+                        pairedRemoteBranches.insert(remoteBranch)
+                    }
+                    comparison = try await compare(
+                        id: "\(repositoryURL.standardizedFileURL.path)#\(name)",
+                        branchName: name,
+                        upstreamName: local.upstreamBranch,
+                        upstreamRemoteName: nil,
+                        upstreamIsMissing: local.upstreamBranch != nil && remoteOID == nil,
+                        localOID: local.oid,
+                        remoteOID: remoteOID,
+                        repositoryURL: repositoryURL
+                    )
                 }
-                let comparison = try await compare(
-                    id: "\(repositoryURL.standardizedFileURL.path)#\(name)",
-                    branchName: name,
-                    upstreamName: local.upstreamBranch,
-                    upstreamIsMissing: local.upstreamBranch != nil && remoteOID == nil,
-                    localOID: local.oid,
-                    remoteOID: remoteOID,
-                    repositoryURL: repositoryURL
-                )
                 branches.append(comparison.branch)
                 if let warning = comparison.warning {
                     comparisonWarnings.append(warning)
@@ -521,6 +583,7 @@ struct RepositoryScanner: Sendable {
                     id: "\(repositoryURL.standardizedFileURL.path)#\(remoteName)/\(name)",
                     branchName: name,
                     upstreamName: nil,
+                    upstreamRemoteName: nil,
                     upstreamIsMissing: false,
                     localOID: nil,
                     remoteOID: remoteOID,
@@ -537,6 +600,7 @@ struct RepositoryScanner: Sendable {
                 return lhs.localOID != nil && rhs.localOID == nil
             }
 
+            let isShallow = await isShallowClone(repositoryURL)
             return ProjectScan(
                 id: repositoryURL.standardizedFileURL.path,
                 name: repositoryURL.lastPathComponent,
@@ -550,7 +614,8 @@ struct RepositoryScanner: Sendable {
                     comparisonWarnings.isEmpty
                         ? nil
                         : comparisonWarnings.joined(separator: "\n"),
-                ])
+                ]),
+                isShallowClone: isShallow
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -573,26 +638,42 @@ struct RepositoryScanner: Sendable {
         }
     }
 
+    /// Reads `for-each-ref` records. A line that does not have the expected
+    /// shape is set aside rather than failing the whole repository, so one odd
+    /// reference cannot hide every branch.
     private func references(
         arguments: [String],
         fieldCount: Int,
         in repositoryURL: URL
-    ) async throws -> [[String]] {
+    ) async throws -> (rows: [[String]], malformedLines: [String]) {
         let output = try await git.run(arguments, in: repositoryURL).output
-        guard !output.isEmpty else { return [] }
+        guard !output.isEmpty else { return ([], []) }
 
-        return try output
-            .split(whereSeparator: \.isNewline)
-            .map { rawLine in
-                // Empty fields (an unset upstream) are significant.
-                let fields = rawLine
-                    .split(separator: "\t", omittingEmptySubsequences: false)
-                    .map(String.init)
-                guard fields.count == fieldCount, !fields[0].isEmpty, !fields[fieldCount - 1].isEmpty else {
-                    throw RepositoryScannerError.malformedReferenceOutput(String(rawLine))
-                }
-                return fields
+        var rows: [[String]] = []
+        var malformedLines: [String] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            // Empty fields (an unset upstream) are significant.
+            let fields = rawLine
+                .split(separator: "\t", omittingEmptySubsequences: false)
+                .map(String.init)
+            if fields.count == fieldCount, !fields[0].isEmpty, !fields[fieldCount - 1].isEmpty {
+                rows.append(fields)
+            } else {
+                malformedLines.append(String(rawLine))
             }
+        }
+        return (rows, malformedLines)
+    }
+
+    /// In a shallow clone `rev-list` sees truncated history, so ahead and
+    /// behind counts may be wrong. A failed check is treated as not shallow.
+    private func isShallowClone(_ repositoryURL: URL) async -> Bool {
+        let result = try? await git.run(
+            ["rev-parse", "--is-shallow-repository"],
+            in: repositoryURL,
+            allowFailure: true
+        )
+        return result?.exitCode == 0 && result?.output == "true"
     }
 
     private static func removing(_ prefix: String, from value: String) -> String {
@@ -603,6 +684,7 @@ struct RepositoryScanner: Sendable {
         id: String,
         branchName: String,
         upstreamName: String?,
+        upstreamRemoteName: String?,
         upstreamIsMissing: Bool,
         localOID: String?,
         remoteOID: String?,
@@ -625,7 +707,8 @@ struct RepositoryScanner: Sendable {
                         remoteOID: remote,
                         aheadCount: counts.ahead,
                         behindCount: counts.behind,
-                        upstreamName: upstreamName
+                        upstreamName: upstreamName,
+                        upstreamRemoteName: upstreamRemoteName
                     ),
                     nil
                 )
@@ -641,7 +724,8 @@ struct RepositoryScanner: Sendable {
                         remoteOID: remote,
                         aheadCount: nil,
                         behindCount: nil,
-                        upstreamName: upstreamName
+                        upstreamName: upstreamName,
+                        upstreamRemoteName: upstreamRemoteName
                     ),
                     "Could not compare \(branchName): \(error.localizedDescription)"
                 )
@@ -657,6 +741,7 @@ struct RepositoryScanner: Sendable {
                     aheadCount: nil,
                     behindCount: nil,
                     upstreamName: upstreamName,
+                    upstreamRemoteName: upstreamRemoteName,
                     upstreamIsMissing: upstreamIsMissing
                 ),
                 nil

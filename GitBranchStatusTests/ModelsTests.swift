@@ -855,6 +855,135 @@ struct ModelsTests {
         #expect(project.remoteOnlyCount == 1)
     }
 
+    // MARK: - Review fixes 2, 7, 10
+
+    @MainActor
+    @Test
+    func testBranchTrackingAnotherRemoteIsComparedWithThatRemote() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusOtherRemote-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        let git = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+        let branchName = try await git.run(["symbolic-ref", "--short", "HEAD"], in: repositoryURL).output
+        let first = try await git.run(["rev-parse", "HEAD"], in: repositoryURL).output
+        _ = try await git.run(
+            ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "Second"],
+            in: repositoryURL
+        )
+
+        // A fork: the branch tracks upstream/<branch> (same commit), while
+        // origin/<branch> is one commit behind and must not be used.
+        _ = try await git.run(
+            ["remote", "add", "upstream", "https://github.com/canonical/repository.git"],
+            in: repositoryURL
+        )
+        _ = try await git.run(["update-ref", "refs/remotes/upstream/\(branchName)", "HEAD"], in: repositoryURL)
+        _ = try await git.run(["update-ref", "refs/remotes/origin/\(branchName)", first], in: repositoryURL)
+        _ = try await git.run(["config", "branch.\(branchName).remote", "upstream"], in: repositoryURL)
+        _ = try await git.run(["config", "branch.\(branchName).merge", "refs/heads/\(branchName)"], in: repositoryURL)
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+        let project = try #require(result.projects.first)
+        #expect(project.remoteName == "origin")
+
+        let rows = project.branches.filter { $0.name == branchName }
+        let local = try #require(rows.first { $0.localOID != nil })
+        #expect(local.status == .inSync)
+        #expect(local.upstreamRemoteName == "upstream")
+        #expect(local.upstreamName == branchName)
+        #expect(local.tracksOtherRemote)
+
+        // origin/<branch> is not this branch's counterpart, so it is listed on its own.
+        let remoteOnly = try #require(rows.first { $0.isRemoteOnly })
+        #expect(remoteOnly.remoteOID == first)
+        #expect(Set(project.branches.map(\.id)).count == project.branches.count)
+    }
+
+    @MainActor
+    @Test
+    func testRepositoriesWithoutAGitHubRemoteAreCounted() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusOtherHost-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        try await Self.createGitHubRepository(at: rootURL.appendingPathComponent("OnGitHub"))
+        try await Self.createGitRepository(
+            at: rootURL.appendingPathComponent("OnGitLab"),
+            remoteURL: "https://gitlab.com/example/project.git"
+        )
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+
+        #expect(result.projects.map(\.name) == ["OnGitHub"])
+        #expect(result.otherHostRepositories.map(\.lastPathComponent) == ["OnGitLab"])
+        #expect(result.skippedRepositories.isEmpty)
+
+        let merged = CatalogScan.merging(result, into: nil)
+        #expect(merged.otherHostRepositories == result.otherHostRepositories)
+    }
+
+    @MainActor
+    @Test
+    func testMalformedReferenceLineDoesNotHideOtherBranches() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusMalformed-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let repositoryURL = rootURL.appendingPathComponent("Repository")
+        _ = try await Self.createCommittedGitHubRepository(at: repositoryURL)
+
+        // Real Git, plus one unexpected line in each for-each-ref listing.
+        let scriptURL = rootURL.appendingPathComponent("git-fixture.sh")
+        try Self.writeExecutable(to: scriptURL, script: """
+        #!/bin/sh
+        if [ "$1" = "for-each-ref" ]; then
+            /usr/bin/git "$@" || exit $?
+            echo "unexpected"
+            exit 0
+        fi
+        exec /usr/bin/git "$@"
+        """)
+
+        let result = try await RepositoryScanner(
+            fetchTimeout: .milliseconds(10),
+            git: GitCommandRunner(executableURL: scriptURL)
+        ).scan(folderURL: rootURL, progress: { _ in })
+
+        let project = try #require(result.projects.first)
+        #expect(project.branches.count == 1)
+        #expect(project.warning?.contains("Ignored 2 unreadable branch records") == true)
+    }
+
+    @MainActor
+    @Test
+    func testShallowCloneIsFlagged() async throws {
+        let rootURL = try makeTemporaryDirectory(prefix: "GitBranchStatusShallow-")
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let sourceURL = rootURL.appendingPathComponent(".source")
+        let git = try await Self.createCommittedGitHubRepository(at: sourceURL)
+        _ = try await git.run(
+            ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "Second"],
+            in: sourceURL
+        )
+
+        let shallowURL = rootURL.appendingPathComponent("Shallow")
+        _ = try await git.run(
+            ["clone", "--quiet", "--depth", "1", "file://\(sourceURL.path)", shallowURL.path],
+            in: rootURL
+        )
+        _ = try await git.run(
+            ["remote", "set-url", "origin", "https://github.com/example/shallow.git"],
+            in: shallowURL
+        )
+        try await Self.createGitHubRepository(at: rootURL.appendingPathComponent("Full"))
+
+        let result = try await RepositoryScanner(fetchTimeout: .milliseconds(10))
+            .scan(folderURL: rootURL, progress: { _ in })
+
+        let shallow = try #require(result.projects.first { $0.name == "Shallow" })
+        let full = try #require(result.projects.first { $0.name == "Full" })
+        #expect(shallow.isShallowClone)
+        #expect(!full.isShallowClone)
+    }
+
     private static func catalog(_ folderURL: URL, projects: [ProjectScan]) -> CatalogScan {
         CatalogScan(
             folderURL: folderURL,

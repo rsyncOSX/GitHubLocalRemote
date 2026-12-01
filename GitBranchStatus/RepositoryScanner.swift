@@ -37,10 +37,12 @@ struct RepositoryScanPolicy: Sendable {
 
     let fetchTimeout: Duration
     /// How many repositories are fetched and compared at the same time, so a
-    /// few slow hosts do not hold up the rest of the scan.
+    /// few slow hosts do not hold up the rest of the scan. A fetch spends
+    /// nearly all its time waiting on the network, so the limit is well above
+    /// the number of CPU cores.
     let maxConcurrentRepositories: Int
 
-    init(fetchTimeout: Duration, maxConcurrentRepositories: Int = 6) {
+    init(fetchTimeout: Duration, maxConcurrentRepositories: Int = 12) {
         self.fetchTimeout = fetchTimeout
         self.maxConcurrentRepositories = max(1, maxConcurrentRepositories)
     }
@@ -103,6 +105,27 @@ struct SSHHostResolver: Sendable {
                 return fields[1].trimmingCharacters(in: .whitespaces).lowercased()
             }
             .first
+    }
+}
+
+/// SSH host alias lookups for one scan. Repositories are inspected
+/// concurrently, so lookups of the same alias share a single `ssh -G`.
+private actor SSHHostCache {
+    private let resolver: SSHHostResolver
+    private var lookups: [String: Task<String?, Error>] = [:]
+
+    init(resolver: SSHHostResolver) {
+        self.resolver = resolver
+    }
+
+    func hostName(for alias: String) async throws -> String? {
+        if let lookup = lookups[alias] {
+            return try await lookup.value
+        }
+        let resolver = resolver
+        let lookup = Task { try await resolver.hostName(for: alias) }
+        lookups[alias] = lookup
+        return try await lookup.value
     }
 }
 
@@ -180,8 +203,8 @@ struct RepositoryScanner: Sendable {
     /// Returns `nil` when it no longer has a GitHub remote.
     func rescanProject(at repositoryURL: URL) async throws -> ProjectScan? {
         try await verifyGitIsAvailable(in: repositoryURL)
-        var resolvedSSHHosts: [String: String?] = [:]
-        switch try await githubRemote(in: repositoryURL, resolvedHosts: &resolvedSSHHosts) {
+        let hostCache = SSHHostCache(resolver: sshHostResolver)
+        switch try await githubRemote(in: repositoryURL, hostCache: hostCache) {
         case let .github(name, remote):
             return try await scanRepository(at: repositoryURL, remoteName: name, remote: remote)
         case .notGitHub:
@@ -252,14 +275,42 @@ struct RepositoryScanner: Sendable {
             $0.path.localizedStandardCompare($1.path) == .orderedAscending
         }
 
+        // Remotes are read concurrently: each lookup is a couple of short Git
+        // commands, and reading them one repository at a time delayed the
+        // first fetch by about a second for a few dozen repositories.
+        let hostCache = SSHHostCache(resolver: sshHostResolver)
+        let lookups = try await withThrowingTaskGroup(of: (Int, RemoteLookup).self) { group in
+            var lookups = [RemoteLookup?](repeating: nil, count: gitRepositories.count)
+            var nextIndex = 0
+            func startNext() -> Bool {
+                guard nextIndex < gitRepositories.count else { return false }
+                let index = nextIndex
+                let repositoryURL = gitRepositories[index]
+                nextIndex += 1
+                group.addTask {
+                    (index, try await githubRemote(in: repositoryURL, hostCache: hostCache))
+                }
+                return true
+            }
+
+            var started = 0
+            while started < policy.maxConcurrentRepositories, startNext() {
+                started += 1
+            }
+            while let (index, lookup) = try await group.next() {
+                try Task.checkCancellation()
+                lookups[index] = lookup
+                _ = startNext()
+            }
+            return lookups
+        }
+
         var qualifiedRepositories: [QualifiedRepository] = []
         var skippedRepositories: [SkippedRepository] = []
         var otherHostRepositories: [URL] = []
-        var resolvedSSHHosts: [String: String?] = [:]
-        for repositoryURL in gitRepositories {
-            try Task.checkCancellation()
-
-            switch try await githubRemote(in: repositoryURL, resolvedHosts: &resolvedSSHHosts) {
+        for (repositoryURL, lookup) in zip(gitRepositories, lookups) {
+            guard let lookup else { continue }
+            switch lookup {
             case let .github(name, remote):
                 qualifiedRepositories.append(
                     QualifiedRepository(url: repositoryURL, remoteName: name, remote: remote)
@@ -331,22 +382,24 @@ struct RepositoryScanner: Sendable {
                 completed += 1
                 _ = startNext()
 
-                await update(
-                    catalogScan(
-                        folderURL: folderURL,
-                        candidateDirectoryCount: candidateDirectoryCount,
-                        gitRepositoryCount: gitRepositories.count,
-                        githubRepositoryCount: total,
-                        projects: results.compactMap { $0 },
-                        skippedRepositories: skippedRepositories,
-                        otherHostRepositories: otherHostRepositories
-                    )
+                let partialResult = catalogScan(
+                    folderURL: folderURL,
+                    candidateDirectoryCount: candidateDirectoryCount,
+                    gitRepositoryCount: gitRepositories.count,
+                    githubRepositoryCount: total,
+                    projects: results.compactMap { $0 },
+                    skippedRepositories: skippedRepositories,
+                    otherHostRepositories: otherHostRepositories
                 )
-                await progress(
-                    inFlight.isEmpty
-                        ? .finished(repositoryName: finishedName, number: completed, total: total)
-                        : checkingProgress()
-                )
+                let currentProgress: RepositoryScanProgress = inFlight.isEmpty
+                    ? .finished(repositoryName: finishedName, number: completed, total: total)
+                    : checkingProgress()
+                // One hop to the main actor for both, so the UI applies the
+                // catalog and the status line in a single update.
+                await MainActor.run {
+                    update(partialResult)
+                    progress(currentProgress)
+                }
                 await Task.yield()
             }
         }
@@ -432,7 +485,7 @@ struct RepositoryScanner: Sendable {
 
     private func githubRemote(
         in repositoryURL: URL,
-        resolvedHosts: inout [String: String?]
+        hostCache: SSHHostCache
     ) async throws -> RemoteLookup {
         let namesOutput: String
         do {
@@ -470,12 +523,7 @@ struct RepositoryScanner: Sendable {
             // the user's SSH configuration; results are cached per scan.
             var resolvedHost: String?
             if let alias = GitHubRemote.sshHost(of: remoteURL), !GitHubRemote.isGitHubHost(alias) {
-                if let cached = resolvedHosts[alias] {
-                    resolvedHost = cached
-                } else {
-                    resolvedHost = try await sshHostResolver.hostName(for: alias)
-                    resolvedHosts[alias] = .some(resolvedHost)
-                }
+                resolvedHost = try await hostCache.hostName(for: alias)
             }
             // parse only consults the resolver for this remote's SSH host.
             guard let githubRemote = GitHubRemote.parse(remoteURL, resolveSSHHost: { _ in resolvedHost }) else {
@@ -525,7 +573,9 @@ struct RepositoryScanner: Sendable {
 
         do {
             let remotePrefix = "refs/remotes/\(remoteName)/"
-            let localRecords = try await references(
+            // Local and remote-tracking references in one listing. Remote
+            // references leave the HEAD and upstream fields empty.
+            let records = try await references(
                 arguments: [
                     "for-each-ref",
                     // The full refname is used: the short form becomes
@@ -533,11 +583,13 @@ struct RepositoryScanner: Sendable {
                     // %(HEAD) is "*" for the checked-out branch, otherwise " ".
                     "--format=%(refname)%09%(HEAD)%09%(upstream)%09%(upstream:remotename)%09%(objectname)",
                     "refs/heads/",
+                    "refs/remotes/",
                 ],
                 fieldCount: 5,
                 in: repositoryURL
             )
-            let localBranches = localRecords.rows
+            let localBranches = records.rows
+                .filter { $0[0].hasPrefix("refs/heads/") }
                 .reduce(into: [String: LocalBranch]()) { branches, fields in
                     let upstream = fields[2]
                     let upstreamRemote = fields[3]
@@ -563,19 +615,22 @@ struct RepositoryScanner: Sendable {
                         otherRemoteUpstream: otherRemoteUpstream
                     )
                 }
-            let remoteRecords = try await references(
-                arguments: [
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname)",
-                    "refs/remotes/",
-                ],
-                fieldCount: 2,
-                in: repositoryURL
-            )
-            let allRemoteReferences = remoteRecords.rows
+            let allRemoteReferences = records.rows
+                .filter { $0[0].hasPrefix("refs/remotes/") }
                 .reduce(into: [String: String]()) { references, fields in
-                    references[fields[0]] = fields[1]
+                    references[fields[0]] = fields[4]
                 }
+
+            // These local checks do not depend on the branch comparisons, so
+            // they run alongside them. When for-each-ref marked a checked-out
+            // branch, HEAD is not detached and that check is skipped.
+            let hasCurrentBranch = localBranches.values.contains(where: \.isCurrent)
+            async let isShallow = isShallowClone(repositoryURL)
+            async let changes = localChanges(in: repositoryURL)
+            async let detachedOID = detachedHeadOID(
+                in: repositoryURL,
+                hasCurrentBranch: hasCurrentBranch
+            )
             let remoteReferences = allRemoteReferences
                 .reduce(into: [String: String]()) { references, entry in
                     guard entry.key.hasPrefix(remotePrefix) else { return }
@@ -589,7 +644,7 @@ struct RepositoryScanner: Sendable {
             var comparisonWarnings: [String] = []
             var pairedRemoteBranches = Set<String>()
 
-            let malformedCount = localRecords.malformedLines.count + remoteRecords.malformedLines.count
+            let malformedCount = records.malformedLines.count
             if malformedCount > 0 {
                 comparisonWarnings.append(
                     "Ignored \(malformedCount) unreadable branch record\(malformedCount == 1 ? "" : "s") from Git."
@@ -664,9 +719,9 @@ struct RepositoryScanner: Sendable {
                 return lhs.localOID != nil && rhs.localOID == nil
             }
 
-            let isShallow = await isShallowClone(repositoryURL)
-            let changes = try await localChanges(in: repositoryURL)
-            let detachedOID = await detachedHeadOID(in: repositoryURL)
+            let isShallowRepository = await isShallow
+            let localChangeCounts = try await changes
+            let detachedHead = await detachedOID
             return ProjectScan(
                 id: repositoryURL.standardizedFileURL.path,
                 name: repositoryURL.lastPathComponent,
@@ -681,9 +736,9 @@ struct RepositoryScanner: Sendable {
                         ? nil
                         : comparisonWarnings.joined(separator: "\n"),
                 ]),
-                isShallowClone: isShallow,
-                localChanges: changes,
-                detachedHeadOID: detachedOID
+                isShallowClone: isShallowRepository,
+                localChanges: localChangeCounts,
+                detachedHeadOID: detachedHead
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -739,19 +794,21 @@ struct RepositoryScanner: Sendable {
     private func localChanges(in repositoryURL: URL) async throws -> LocalChanges? {
         do {
             // NUL-separated with renames off, so each entry is exactly one path.
-            let status = try await git.run(
+            async let statusResult = git.run(
                 ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=dirty"],
                 in: repositoryURL,
                 timeout: Self.localStatusTimeout
-            ).output
-            let entries = status.split(separator: "\0").filter { !$0.isEmpty }
-            let untracked = entries.count { $0.hasPrefix("??") }
-
-            let stashes = try await git.run(
+            )
+            async let stashResult = git.run(
                 ["stash", "list", "--format=%H"],
                 in: repositoryURL,
                 timeout: Self.localStatusTimeout
-            ).output
+            )
+            let status = try await statusResult.output
+            let entries = status.split(separator: "\0").filter { !$0.isEmpty }
+            let untracked = entries.count { $0.hasPrefix("??") }
+
+            let stashes = try await stashResult.output
             let stashCount = stashes.split(whereSeparator: \.isNewline).count
 
             return LocalChanges(
@@ -768,7 +825,10 @@ struct RepositoryScanner: Sendable {
 
     /// The abbreviated commit HEAD points at when no branch is checked out,
     /// otherwise `nil`. A repository with no commits yet is not detached.
-    private func detachedHeadOID(in repositoryURL: URL) async -> String? {
+    /// `hasCurrentBranch` (from for-each-ref's `%(HEAD)`) settles it without
+    /// running Git.
+    private func detachedHeadOID(in repositoryURL: URL, hasCurrentBranch: Bool) async -> String? {
+        guard !hasCurrentBranch else { return nil }
         guard let symbolic = try? await git.run(
             ["symbolic-ref", "--quiet", "HEAD"],
             in: repositoryURL,
@@ -809,11 +869,17 @@ struct RepositoryScanner: Sendable {
         switch (localOID, remoteOID) {
         case let (.some(local), .some(remote)):
             do {
-                let counts = try await divergenceCounts(
-                    localOID: local,
-                    remoteOID: remote,
-                    repositoryURL: repositoryURL
-                )
+                // The same commit is always in sync; Git is only asked when
+                // the two differ.
+                let counts: (ahead: Int, behind: Int) = if local == remote {
+                    (0, 0)
+                } else {
+                    try await divergenceCounts(
+                        localOID: local,
+                        remoteOID: remote,
+                        repositoryURL: repositoryURL
+                    )
+                }
                 return (
                     BranchRecord(
                         id: id,

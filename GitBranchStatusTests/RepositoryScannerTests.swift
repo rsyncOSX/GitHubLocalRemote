@@ -663,7 +663,7 @@ struct RepositoryScannerTests {
         let repositoryURL = rootURL.appendingPathComponent("Repository")
         _ = try await createCommittedGitHubRepository(at: repositoryURL)
 
-        // Real Git, plus one unexpected line in each for-each-ref listing.
+        // Real Git, plus one unexpected line in the for-each-ref listing.
         let scriptURL = rootURL.appendingPathComponent("git-fixture.sh")
         try writeExecutable(to: scriptURL, script: """
         #!/bin/sh
@@ -682,7 +682,7 @@ struct RepositoryScannerTests {
 
         let project = try #require(result.projects.first)
         #expect(project.branches.count == 1)
-        #expect(project.warning?.contains("Ignored 2 unreadable branch records") == true)
+        #expect(project.warning?.contains("Ignored 1 unreadable branch record") == true)
     }
 
     @MainActor
@@ -807,7 +807,7 @@ struct RepositoryScannerTests {
 
     @Test
     func testScanPolicyKeepsAtLeastOneSlot() {
-        #expect(RepositoryScanPolicy.standard.maxConcurrentRepositories == 6)
+        #expect(RepositoryScanPolicy.standard.maxConcurrentRepositories == 12)
         #expect(RepositoryScanPolicy(fetchTimeout: .seconds(1), maxConcurrentRepositories: 0)
             .maxConcurrentRepositories == 1)
     }

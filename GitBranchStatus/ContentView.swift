@@ -6,9 +6,10 @@ struct ContentView: View {
     @State private var model: AppModel
     @State private var isChoosingFolder = false
 
-    /// The app remembers its folder in `UserDefaults.standard`; tests and
-    /// previews pass a model that remembers nothing.
-    init(model: AppModel = AppModel(defaults: .standard)) {
+    /// The app passes a model that remembers its folder in
+    /// `UserDefaults.standard`; tests and previews pass one that remembers
+    /// nothing.
+    init(model: AppModel) {
         _model = State(initialValue: model)
     }
 
@@ -43,9 +44,6 @@ struct ContentView: View {
             case let .failure(error):
                 model.errorMessage = error.localizedDescription
             }
-        }
-        .task {
-            model.restoreLastFolder()
         }
         .fileDialogMessage("Choose the folder that contains your local Git projects.")
         .fileDialogConfirmationLabel("Scan Folder")
@@ -119,6 +117,7 @@ private struct ScanningView: View {
 private struct CatalogView: View {
     @Bindable var model: AppModel
     let chooseFolder: () -> Void
+    @State private var branchSearchText = ""
 
     var body: some View {
         NavigationSplitView {
@@ -129,17 +128,23 @@ private struct CatalogView: View {
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
         } detail: {
-            if let project = model.selectedProject {
-                ProjectDetailView(model: model, project: project)
-            } else if let scan = model.catalogScan, scan.projects.isEmpty {
-                NoProjectsView(scan: scan)
-            } else {
-                ContentUnavailableView(
-                    "Select a Project",
-                    systemImage: "arrow.triangle.branch",
-                    description: Text("Choose a GitHub project in the sidebar.")
-                )
+            Group {
+                if let project = model.selectedProject {
+                    ProjectDetailView(model: model, project: project, searchText: $branchSearchText)
+                } else if let scan = model.catalogScan, scan.projects.isEmpty {
+                    NoProjectsView(scan: scan)
+                } else {
+                    ContentUnavailableView(
+                        "Select a Project",
+                        systemImage: "arrow.triangle.branch",
+                        description: Text("Choose a GitHub project in the sidebar.")
+                    )
+                }
             }
+            // Attached to the whole detail column rather than to the project
+            // view, so the toolbar search item is created once with the window
+            // instead of when the first project appears mid-scan.
+            .searchable(text: $branchSearchText, placement: .toolbar, prompt: "Filter branches")
         }
         .navigationSplitViewStyle(.balanced)
         .safeAreaInset(edge: .bottom) {
@@ -311,31 +316,31 @@ private struct ProjectSidebarRow: View {
     let project: ProjectScan
     var isRescanning = false
 
-    private var isHealthy: Bool {
-        project.warningMessage == nil && !project.branches.isEmpty && project.attentionCount == 0
+    private func isHealthy(_ counts: BranchCounts) -> Bool {
+        project.warningMessage == nil && !project.branches.isEmpty && counts.attention == 0
             && !project.hasLocalChanges
     }
 
-    private var remoteOnlySuffix: String {
-        project.remoteOnlyCount == 0 ? "" : " · \(project.remoteOnlyCount) remote only"
-    }
-
-    private var summary: String {
+    private func summary(_ counts: BranchCounts) -> String {
         if project.warningMessage != nil, project.branches.isEmpty {
             return "Could not read branches"
         }
         if project.branches.isEmpty {
             return "No branches found"
         }
-        let localCount = project.localBranchCount
-        if project.attentionCount == 0 {
+        let remoteOnlySuffix = counts.remoteOnly == 0 ? "" : " · \(counts.remoteOnly) remote only"
+        let localCount = counts.local
+        if counts.attention == 0 {
             let synced = localCount == 1 ? "Local branch in sync" : "All \(localCount) local branches in sync"
-            return localCount == 0 ? "\(project.remoteOnlyCount) remote only" : synced + remoteOnlySuffix
+            return localCount == 0 ? "\(counts.remoteOnly) remote only" : synced + remoteOnlySuffix
         }
-        return "\(project.attentionCount) of \(localCount) local need attention" + remoteOnlySuffix
+        return "\(counts.attention) of \(localCount) local need attention" + remoteOnlySuffix
     }
 
     var body: some View {
+        // Counted once per row update rather than once per derived value.
+        let counts = project.branchCounts
+        let isHealthy = isHealthy(counts)
         HStack(spacing: 9) {
             Group {
                 if isRescanning {
@@ -352,7 +357,7 @@ private struct ProjectSidebarRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(project.name)
                     .lineLimit(1)
-                Text(summary)
+                Text(summary(counts))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if project.hasLocalChanges, let changes = project.localChanges {
@@ -371,8 +376,8 @@ private struct ProjectSidebarRow: View {
 private struct ProjectDetailView: View {
     let model: AppModel
     let project: ProjectScan
+    @Binding var searchText: String
     @State private var filter: BranchFilter = .all
-    @State private var searchText = ""
 
     private var visibleBranches: [BranchRecord] {
         project.branches.filter { branch in
@@ -382,6 +387,8 @@ private struct ProjectDetailView: View {
     }
 
     var body: some View {
+        // Filtered once per update, not once for the check and again for the table.
+        let branches = visibleBranches
         VStack(spacing: 0) {
             ProjectHeader(model: model, project: project, filter: $filter)
 
@@ -389,15 +396,14 @@ private struct ProjectDetailView: View {
                 WarningBanner(message: warning)
             }
 
-            if visibleBranches.isEmpty {
+            if branches.isEmpty {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                BranchTable(branches: visibleBranches, remoteName: project.remoteName)
+                BranchTable(branches: branches, remoteName: project.remoteName)
             }
         }
         .navigationTitle(project.name)
-        .searchable(text: $searchText, prompt: "Filter branches")
         // The status filter is kept while moving between projects, which helps
         // triage, but a branch-name search belongs to one project.
         .onChange(of: project.id) {
@@ -518,34 +524,35 @@ private struct ProjectHeader: View {
                 }
             }
 
+            let counts = project.branchCounts
             HStack(spacing: 10) {
                 SummaryCard(
                     title: "Local ahead",
-                    count: project.count(for: .localAhead),
+                    count: counts.count(for: .localAhead),
                     systemImage: "arrow.up.circle.fill",
                     color: .blue
                 )
                 SummaryCard(
                     title: "In sync",
-                    count: project.count(for: .inSync),
+                    count: counts.count(for: .inSync),
                     systemImage: "checkmark.circle.fill",
                     color: .green
                 )
                 SummaryCard(
                     title: "Remote ahead",
-                    count: project.count(for: .remoteAhead),
+                    count: counts.count(for: .remoteAhead),
                     systemImage: "arrow.down.circle.fill",
                     color: .orange
                 )
                 SummaryCard(
                     title: "Diverged",
-                    count: project.count(for: .diverged),
+                    count: counts.count(for: .diverged),
                     systemImage: "arrow.triangle.branch",
                     color: .red
                 )
                 SummaryCard(
                     title: "Unknown",
-                    count: project.count(for: .unknown),
+                    count: counts.count(for: .unknown),
                     systemImage: "questionmark.circle.fill",
                     color: .gray
                 )

@@ -50,6 +50,9 @@ struct GitCommandRunner: Sendable {
 
     let executableURL: URL
     private let baseEnvironment: [String: String]
+    /// Built once: every command uses the same environment, and merging the
+    /// whole process environment again for each command is wasted work.
+    private let nonInteractiveEnvironment: [String: String]
 
     init(
         executableURL: URL = GitCommandRunner.preferredExecutableURL(),
@@ -57,6 +60,7 @@ struct GitCommandRunner: Sendable {
     ) {
         self.executableURL = executableURL
         self.baseEnvironment = baseEnvironment
+        self.nonInteractiveEnvironment = Self.nonInteractiveEnvironment(from: baseEnvironment)
     }
 
     /// The first executable Git among `candidates`, or `/usr/bin/git`.
@@ -127,8 +131,10 @@ struct GitCommandRunner: Sendable {
     /// alone here: a user's `GIT_SSH_COMMAND` or `core.sshCommand` (for example
     /// a per-repository key) must keep working, so network commands add
     /// ``nonInteractiveSSHCommand`` only when neither is configured.
-    private var nonInteractiveEnvironment: [String: String] {
-        Self.addingConfiguration(
+    private static func nonInteractiveEnvironment(
+        from baseEnvironment: [String: String]
+    ) -> [String: String] {
+        addingConfiguration(
             Self.enforcedConfiguration,
             to: baseEnvironment.merging(
                 [

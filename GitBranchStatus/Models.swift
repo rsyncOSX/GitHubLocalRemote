@@ -257,6 +257,23 @@ struct ProjectScan: Identifiable, Equatable, Sendable {
         return message.isEmpty ? nil : message
     }
 
+    /// Every branch count in one pass, for views that show several of them.
+    var branchCounts: BranchCounts {
+        var counts = BranchCounts()
+        for branch in branches {
+            counts.byStatus[branch.status, default: 0] += 1
+            if branch.isRemoteOnly {
+                counts.remoteOnly += 1
+            } else {
+                counts.local += 1
+            }
+            if branch.needsAttention {
+                counts.attention += 1
+            }
+        }
+        return counts
+    }
+
     func count(for status: BranchSyncStatus) -> Int {
         branches.count { $0.status == status }
     }
@@ -271,6 +288,18 @@ struct ProjectScan: Identifiable, Equatable, Sendable {
 
     var remoteOnlyCount: Int {
         branches.count(where: \.isRemoteOnly)
+    }
+}
+
+struct BranchCounts: Equatable, Sendable {
+    var byStatus: [BranchSyncStatus: Int] = [:]
+    /// Branches that exist locally, whatever their remote state.
+    var local = 0
+    var remoteOnly = 0
+    var attention = 0
+
+    func count(for status: BranchSyncStatus) -> Int {
+        byStatus[status, default: 0]
     }
 }
 

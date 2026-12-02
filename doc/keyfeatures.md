@@ -4,6 +4,7 @@ This document describes the main features of Git Branch Status and how
 each one works in code. File references are relative to the repository root.
 The `ProcessGit` package is a separate Swift package
 (`https://github.com/rsyncOSX/ProcessGit`, pinned to **1.1.5**).
+The document reflects version **1.1.9** (build 8).
 
 Contents
 
@@ -22,6 +23,8 @@ Contents
 13. [User interface features](#13-user-interface-features)
 14. [Persistence](#14-persistence)
 15. [Tuning knobs](#15-tuning-knobs)
+16. [Performance](#16-performance)
+17. [Tests](#17-tests)
 
 ---
 
@@ -46,7 +49,7 @@ GitCommandRunner         SSHHostResolver    ← Git policy: environment, config,
 
 | Layer | File | Role |
 |---|---|---|
-| App entry | `GitBranchStatus/GitBranchStatusApp.swift` | A single `Window` scene, min size 820×520 |
+| App entry | `GitBranchStatus/GitBranchStatusApp.swift` | A single `Window` scene, min size 820×520. Owns the `AppModel` and restores the last folder before the first frame |
 | UI | `GitBranchStatus/ContentView.swift` | Welcome, scanning, catalog sidebar, branch table |
 | State | `GitBranchStatus/AppModel.swift` | Main-actor model; starts and cancels scans |
 | Domain | `GitBranchStatus/Models.swift` | `CatalogScan`, `ProjectScan`, `BranchRecord`, `GitHubRemote`, filters |
@@ -61,7 +64,7 @@ boundaries without locks.
 
 ## 2. Repository discovery
 
-**Where:** `RepositoryScanner.performScan` (`RepositoryScanner.swift:194`).
+**Where:** `RepositoryScanner.performScan` (`RepositoryScanner.swift:217`).
 
 1. The chosen folder is checked for readability; otherwise
    `RepositoryScannerError.cannotReadFolder` is thrown.
@@ -72,7 +75,7 @@ boundaries without locks.
 3. A `FileManager` enumerator walks the tree. It skips hidden files, hidden
    folders and symbolic links (so it cannot loop).
 4. A folder is a repository when it contains a `.git` *directory*
-   (`isRepository`, line 387). When one is found, `skipDescendants()` is
+   (`isRepository`, line 440). When one is found, `skipDescendants()` is
    called, so build output, `node_modules`, vendored checkouts and submodules
    inside it are not searched.
 5. If the chosen folder is itself a repository, it is the only project.
@@ -88,8 +91,9 @@ network fetches.
 
 ## 3. GitHub remote qualification and SSH host aliases
 
-**Where:** `githubRemote(in:resolvedHosts:)` (`RepositoryScanner.swift:433`),
-`GitHubRemote` (`Models.swift`), `SSHHostResolver` (`RepositoryScanner.swift:51`).
+**Where:** `githubRemote(in:hostCache:)` (`RepositoryScanner.swift:486`),
+`GitHubRemote` (`Models.swift`), `SSHHostResolver` (`RepositoryScanner.swift:53`),
+`SSHHostCache` (`RepositoryScanner.swift:113`).
 
 For each repository:
 
@@ -112,8 +116,11 @@ For each repository:
      passed.
    - It has a 5 s timeout through `ProcessGit`. Any failure means "not
      resolved".
-   - Results are cached per scan in `resolvedSSHHosts` (`[String: String?]`,
-     which also caches negative results).
+   - Results are cached per scan in `SSHHostCache`, a private actor that
+     stores one `Task<String?, Error>` per alias. Because repositories are
+     qualified concurrently, two repositories using the same alias share a
+     single `ssh -G` run: the second caller awaits the first caller's task.
+     Negative results (`nil`) are cached too.
 5. The outcome is one of three cases:
    - `.github(name, remote)`: the repository is scanned.
    - `.notGitHub`: it is listed under "other hosts" in the sidebar.
@@ -124,20 +131,28 @@ The web URL shown for **Open on GitHub** is rebuilt from `owner` and `repo`
 (`GitHubRemote.webURL`). It is never taken from the raw remote, so
 credentials embedded in an `https://user:token@…` remote never reach the UI.
 
-Qualification runs **sequentially** on purpose. The SSH alias cache is passed
-`inout` and shared across repositories, and these commands are fast and local.
+Qualification runs **concurrently** (`RepositoryScanner.swift:282`). It uses the
+same sliding-window task group as the fetch phase (§4), with at most
+`maxConcurrentRepositories` lookups in flight. Each lookup is only a couple of
+short local Git commands, but reading them one repository at a time delayed
+the first fetch by about a second for a few dozen repositories. Results are
+stored in a pre-sized array by index, so the sorted order is kept. The
+classification into GitHub / other hosts / skipped then runs in a plain loop
+over that array.
 
 ---
 
 ## 4. Parallel scanning with a bounded task group
 
-**Where:** `RepositoryScanner.swift:285–347`, limit in
+**Where:** `RepositoryScanner.swift:340–405`, limit in
 `RepositoryScanPolicy` (`RepositoryScanner.swift:35`).
 
 The expensive part of a scan is `git fetch` over the network. Repositories are
 therefore fetched and compared **concurrently, at most
-`maxConcurrentRepositories` (default 6) at a time**. A few slow or dead hosts
-cannot hold up the rest.
+`maxConcurrentRepositories` (default 12) at a time**. A few slow or dead hosts
+cannot hold up the rest. A fetch spends nearly all its time waiting on the
+network, so the limit is deliberately well above the number of CPU cores
+(it was raised from 6 to 12 in 1.1.9).
 
 ```swift
 try await withThrowingTaskGroup(of: (Int, ProjectScan).self) { group in
@@ -162,19 +177,23 @@ try await withThrowingTaskGroup(of: (Int, ProjectScan).self) { group in
         inFlight.removeValue(forKey: index)
         completed += 1
         _ = startNext()                                                       // refill one slot
-        await update(catalogScan(…))                                          // partial result
-        await progress(…)
+        let partialResult = catalogScan(…)
+        let currentProgress = …
+        await MainActor.run {                                                 // one hop for both
+            update(partialResult)
+            progress(currentProgress)
+        }
     }
 }
 ```
 
 How it works:
 
-- **Sliding window, not batches.** The window is filled with up to 6 tasks.
+- **Sliding window, not batches.** The window is filled with up to 12 tasks.
   Each time `group.next()` returns a finished one, exactly one new task is
-  started. Six repositories are always in flight until the queue is empty. A
-  slow repository never blocks the five slots next to it, which fixed batches
-  of six would.
+  started. Twelve repositories are always in flight until the queue is empty.
+  A slow repository never blocks the slots next to it, which fixed batches
+  would.
 - **Stable ordering.** `results` is a pre-sized `[ProjectScan?]` indexed by
   the sorted position. Each child returns `(index, project)`, so partial and
   final catalogs keep alphabetical order whatever order the fetches finish in.
@@ -184,12 +203,16 @@ How it works:
   (`RepositoryScanner`, `QualifiedRepository` fields, `index`).
 - **Where the parallelism really is.** Each child task spends most of its time
   awaiting `ProcessGit`, which waits for the child process on a dedicated
-  thread (see §8). Up to six `git fetch` processes run at the same time,
+  thread (see §8). Up to twelve `git fetch` processes run at the same time,
   and Swift's cooperative thread pool is never blocked.
-- **Inside one repository, work is sequential.** `scanRepository` runs fetch →
-  `for-each-ref` → `rev-list` per branch → `status` → `stash list` one after
-  another. Parallelism is across repositories, which keeps the number of
-  processes bounded at roughly 6.
+- **Inside one repository, work is mostly sequential.** `scanRepository` runs
+  fetch → one `for-each-ref` → `rev-list` per differing branch in order. The
+  independent local checks (shallow clone, `status`, `stash list`, detached
+  HEAD) run alongside the branch comparisons with `async let` (see §6). The
+  number of processes is therefore bounded at a small multiple of the window.
+- **One main-actor hop per result.** The partial catalog and the progress line
+  are delivered together in a single `MainActor.run`, so SwiftUI applies both
+  in one update instead of two.
 - **Cancellation** propagates automatically to all child tasks of the group.
   In `ProcessGit` that kills each running Git process group (§9).
   `try Task.checkCancellation()` in the drain loop stops the refilling.
@@ -201,8 +224,8 @@ How it works:
 
 ## 5. Branch comparison
 
-**Where:** `scanRepository` (`RepositoryScanner.swift:490`), `compare`
-(line 798), `divergenceCounts` (line 886), `BranchComparison.classify`
+**Where:** `scanRepository` (`RepositoryScanner.swift:538`), `compare`
+(line 858), `divergenceCounts` (line 952), `BranchComparison.classify`
 (`Models.swift`).
 
 ### 5.1 Fetch
@@ -221,19 +244,26 @@ git fetch --prune --quiet --no-auto-maintenance <remote>
 
 ### 5.2 Reading references
 
-Two `git for-each-ref` calls read everything at once, with no command per
-branch:
+A **single** `git for-each-ref` call reads local and remote-tracking
+references at once, with no command per branch:
 
-- Local: `refs/heads/` with
-  `%(refname)\t%(HEAD)\t%(upstream)\t%(upstream:remotename)\t%(objectname)`
-- Remote: `refs/remotes/` with `%(refname)\t%(objectname)`
+```
+git for-each-ref \
+  --format=%(refname)%09%(HEAD)%09%(upstream)%09%(upstream:remotename)%09%(objectname) \
+  refs/heads/ refs/remotes/
+```
+
+The rows are split afterwards by prefix: `refs/heads/…` rows become local
+branches, `refs/remotes/…` rows become remote references (for those the HEAD
+and upstream fields are simply empty, and the object name is field 5).
+Before 1.1.9 this took two separate `for-each-ref` processes.
 
 Details:
 
 - The **full** refname is used. The short form turns into `heads/<name>` when
   a tag has the same name as a branch.
 - `%(HEAD)` is `*` for the checked-out branch, which marks the current branch.
-- `references(…)` (line 712) splits on tabs and keeps empty fields, because an
+- `references(…)` (line 767) splits on tabs and keeps empty fields, because an
   empty upstream matters. A line with the wrong field count is set aside as
   *malformed* and reported in a warning, so one odd ref cannot hide every
   branch.
@@ -256,7 +286,11 @@ Remote branches that were not paired become **remote-only** rows.
 
 ### 5.4 Ahead/behind and classification
 
-When both sides exist:
+When both sides exist and point at the **same commit**, the branch is in sync
+(0 ahead, 0 behind) and no Git command runs. This is the common case, so most
+branches cost nothing beyond the shared `for-each-ref`.
+
+When the commits differ:
 
 ```
 git rev-list --left-right --count <localOID>...<remoteOID>
@@ -286,15 +320,18 @@ the project is still shown.
 
 ## 6. Uncommitted work, stashes, HEAD and shallow clones
 
-A branch can be *in sync* while real work sits only on disk. After the branch
-comparison, each project also collects:
+A branch can be *in sync* while real work sits only on disk. Each project also
+collects the facts below. They do not depend on the branch comparisons, so
+they are started with `async let` right after `for-each-ref` and run
+**alongside** the `rev-list` calls. Inside `localChanges`, `status` and
+`stash list` also run concurrently.
 
 | Feature | Command | Notes |
 |---|---|---|
-| Changed / untracked files (`localChanges`, line 739) | `git status --porcelain=v1 -z --no-renames --ignore-submodules=dirty` | NUL-separated with renames off, so each entry is exactly one path. `??` marks untracked files. 20 s timeout |
+| Changed / untracked files (`localChanges`, line 794) | `git status --porcelain=v1 -z --no-renames --ignore-submodules=dirty` | NUL-separated with renames off, so each entry is exactly one path. `??` marks untracked files. 20 s timeout |
 | Stash count | `git stash list --format=%H` | 20 s timeout |
-| Detached HEAD (`detachedHeadOID`, line 771) | `git symbolic-ref --quiet HEAD`, then `git rev-parse --short HEAD` | Exit code 1 means detached. A repository with no commits is not reported as detached |
-| Shallow clone (`isShallowClone`, line 785) | `git rev-parse --is-shallow-repository` | Ahead/behind counts may be wrong in a shallow clone, so the UI warns |
+| Detached HEAD (`detachedHeadOID`, line 830) | `git symbolic-ref --quiet HEAD`, then `git rev-parse --short HEAD` | Skipped entirely when `for-each-ref`'s `%(HEAD)` already marked a checked-out branch. Exit code 1 means detached. A repository with no commits is not reported as detached |
+| Shallow clone (`isShallowClone`, line 845) | `git rev-parse --is-shallow-repository` | Ahead/behind counts may be wrong in a shallow clone, so the UI warns |
 
 If `status` or `stash list` fails, `localChanges` is `nil` ("unknown"). It is
 never reported as a clean tree. `GIT_OPTIONAL_LOCKS=0` (see §7) keeps
@@ -309,6 +346,10 @@ never reported as a clean tree. `GIT_OPTIONAL_LOCKS=0` (see §7) keeps
 `GitCommandRunner` is the *Git policy* layer on top of the generic
 `ProcessGit` executor. Every Git command in the app goes through
 `GitCommandRunner.run(_:in:allowFailure:timeout:environment:)`.
+
+The non-interactive environment (§7.2 and §7.4) is built **once**, in the
+runner's initializer, and reused for every command. Merging the whole process
+environment again for each Git command was measurable wasted work.
 
 ### 7.1 Choosing the Git binary
 
@@ -339,7 +380,7 @@ from a terminal.
 
 ### 7.3 SSH without breaking per-project keys
 
-For `fetch`, `fetchEnvironment(in:)` (`RepositoryScanner.swift:397`) adds
+For `fetch`, `fetchEnvironment(in:)` (`RepositoryScanner.swift:450`) adds
 `GIT_SSH_COMMAND="ssh -oBatchMode=yes -oConnectTimeout=10"` **only if** the
 user has neither `GIT_SSH_COMMAND`/`GIT_SSH` in the environment nor
 `core.sshCommand` in the repository. `GIT_SSH_COMMAND` would override a
@@ -469,7 +510,8 @@ return try await withTaskCancellationHandler {
 
 The blocking wait happens on a **dedicated `Thread` per process**, never on a
 cooperative-pool thread. With six repositories in flight there are about six
-monitor threads parked in `kevent`. The Swift concurrency pool stays free for
+monitor threads parked in `kevent` (a few more while the concurrent local
+checks of §6 run). The Swift concurrency pool stays free for
 the UI and the scanner. This avoids the pool starvation that a blocking
 `waitUntilExit()` inside `async` code causes.
 
@@ -602,6 +644,10 @@ The scanner reports to the UI through two `@MainActor @Sendable` closures:
   repository, so the sidebar fills in while the scan runs and the first
   project is selected as soon as it exists.
 
+After each completed repository both closures are called inside one
+`MainActor.run`, so the catalog and the status line change in the same
+SwiftUI update.
+
 When **rescanning the same folder**, `CatalogScan.merging(partial, into:
 previous)` keeps projects that have not been rescanned yet visible and
 selectable from the previous result. Rescanned projects replace them in
@@ -615,7 +661,7 @@ between results.
 ## 11. Single-project rescan
 
 **Where:** `AppModel.rescanProject(_:)` and `RepositoryScanner.rescanProject(at:)`
-(`RepositoryScanner.swift:181`). Triggered with **⌘R**, the project header
+(`RepositoryScanner.swift:204`). Triggered with **⌘R**, the project header
 button or the sidebar context menu.
 
 - It runs the availability check, remote qualification and `scanRepository`
@@ -659,7 +705,10 @@ normalises them again, so an empty diagnostic never shows an orange banner.
 **Where:** `GitBranchStatus/ContentView.swift`.
 
 - **Folder picker** (`.fileImporter`), ⌘O. The last folder is restored and
-  scanned at launch (`.task { model.restoreLastFolder() }`).
+  scanned at launch. `GitBranchStatusApp.init` creates the `AppModel` and
+  calls `restoreLastFolder()` before the first frame, so launch goes straight
+  to the scanning/catalog view and never builds the welcome screen only to
+  replace it a frame later.
 - **Full rescan:** ⇧⌘R. **Project rescan:** ⌘R.
 - **Sidebar** lists projects with a health summary ("N of M local need
   attention", local changes). Below them, labels count the *Other hosts* and
@@ -671,7 +720,15 @@ normalises them again, so an empty diagnostic never shows an orange banner.
   card per status, local-changes summary and a shallow-clone warning.
 - **Branch filter** picker: All, Needs attention, Local ahead, In sync,
   Remote ahead, Diverged, Could not compare (`BranchFilter`).
-- **Search** (`.searchable`) filters branches by name.
+- **Search** (`.searchable`, toolbar placement) filters branches by name. It is
+  attached to the whole detail column, not to the project view, so the
+  toolbar search field is created once with the window rather than when the
+  first project appears mid-scan. The search text is cleared when another
+  project is selected; the status filter is kept.
+- **Branch counts** for the sidebar row and the header summary cards come from
+  `ProjectScan.branchCounts` (`BranchCounts`, `Models.swift`), which counts
+  per status, local, remote-only and needs-attention in a single pass over the
+  branches. The visible (filtered) branch list is computed once per update.
 - **Branch table** columns: Branch (with current-branch marker and upstream
   info, including a differently named or other-remote upstream), Status,
   Local and Remote short OIDs (8 characters), Ahead, Behind.
@@ -696,7 +753,7 @@ normalises them again, so an empty diagnostic never shows an orange banner.
 
 | Setting | Location | Default |
 |---|---|---|
-| Parallel repositories | `RepositoryScanPolicy(maxConcurrentRepositories:)` | 6 (minimum 1) |
+| Parallel repositories (fetch and remote lookup) | `RepositoryScanPolicy(maxConcurrentRepositories:)` | 12 (minimum 1) |
 | Fetch timeout | `RepositoryScanPolicy(fetchTimeout:)` / `.standard` | 45 s |
 | Status/stash timeout | `RepositoryScanner.localStatusTimeout` | 20 s |
 | Git availability timeout | `RepositoryScanner.gitAvailabilityTimeout` | 20 s |
@@ -709,3 +766,38 @@ normalises them again, so an empty diagnostic never shows an orange banner.
 The scanner takes these through its initializer, so tests can inject a short
 timeout, a lower limit, a fake `GitCommandRunner` environment or a custom
 `SSHHostResolver` (with its own `ssh` binary and config file).
+
+---
+
+## 16. Performance
+
+Version 1.1.9 removed work found in an Instruments trace of a full scan. The
+changes are described in their sections; in summary:
+
+| Change | Effect | Section |
+|---|---|---|
+| Concurrency raised from 6 to 12 | Fetches are network-bound and dominated scan time | §4 |
+| Remotes read concurrently, shared `SSHHostCache` actor | First fetch starts sooner | §3 |
+| One `for-each-ref` for local and remote refs | One process per repository instead of two | §5.2 |
+| `rev-list` skipped when both sides are the same commit | No process for in-sync branches | §5.4 |
+| `symbolic-ref` skipped when a current branch is known | One process fewer per repository | §6 |
+| Shallow, status, stash, detached-HEAD checks run concurrently | Shorter per-repository time | §6 |
+| Partial catalog and progress in one main-actor hop | Half as many UI updates during a scan | §4, §10 |
+| Git environment built once per runner | Less work per command | §7 |
+| Model created and folder restored in `App.init` | Welcome screen not built at launch | §13 |
+| Toolbar search attached to the detail column | Toolbar not rebuilt when the first project appears | §13 |
+| Branch counts in one pass, visible branches filtered once | Less main-thread work per redraw | §13 |
+
+---
+
+## 17. Tests
+
+The `GitBranchStatusTests` target uses Swift Testing.
+
+| File | Covers |
+|---|---|
+| `RepositoryScannerTests.swift` | `RepositoryScanner`, `RepositoryScanPolicy` and `SSHHostResolver` against real temporary Git repositories: discovery, qualification, comparison, timeouts, cancellation |
+| `ModelsTests.swift` | Model types, remote URL parsing, filters, warnings, catalog merging and `AppModel` |
+| `GitCommandRunnerTests.swift` | Git selection, the non-interactive environment and enforced configuration |
+| `WelcomeRenderingTests.swift` | Rendering of the welcome screen |
+| `TestSupport.swift` | Shared helpers: temporary folders, process checks, `waitUntil` (runs on the caller's actor), repository and scanner fixtures |
